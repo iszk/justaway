@@ -12,10 +12,114 @@ export interface LogQuery {
 	offset?: number;
 }
 
-interface Line {
+const rowsPerBlock = 1024;
+const bytesPerBlock = 32 * 1024;
+const present = 1;
+const stderr = 2;
+const truncated = 4;
+
+class LineBlock {
+	readonly offset: number;
+	end: number;
+	live = 0;
+	private used = 0;
+	private bytes = Buffer.alloc(0);
+	private flags = new Uint8Array(1);
+	// Each slot stores the current start and the original end in the byte slab.
+	private bounds: Uint16Array | Float64Array;
+
+	constructor(offset: number, length: number) {
+		this.offset = this.end = offset;
+		this.bounds =
+			length <= bytesPerBlock ? new Uint16Array(2) : new Float64Array(2);
+	}
+
+	fits(offset: number, length: number) {
+		return (
+			offset - this.offset < rowsPerBlock && this.used + length <= bytesPerBlock
+		);
+	}
+
+	append(offset: number, stream: Stream, bytes: Buffer, partial: boolean) {
+		const slot = offset - this.offset;
+		const end = this.used + bytes.length;
+		if (slot >= this.flags.length) {
+			const capacity = 2 ** Math.ceil(Math.log2(slot + 1));
+			const flags = new Uint8Array(capacity);
+			flags.set(this.flags);
+			this.flags = flags;
+			const bounds = new Uint16Array(capacity * 2);
+			bounds.set(this.bounds);
+			this.bounds = bounds;
+		}
+		if (end > this.bytes.length) {
+			const capacity = Math.max(
+				end,
+				Math.min(bytesPerBlock, Math.max(128, this.bytes.length * 2)),
+			);
+			const buffer = Buffer.allocUnsafeSlow(capacity);
+			this.bytes.copy(buffer, 0, 0, this.used);
+			this.bytes = buffer;
+		}
+		bytes.copy(this.bytes, this.used);
+		this.flags[slot] =
+			present | (stream === "stderr" ? stderr : 0) | (partial ? truncated : 0);
+		this.bounds[slot * 2] = this.used;
+		this.bounds[slot * 2 + 1] = end;
+		this.used = end;
+		this.end = offset + 1;
+		this.live++;
+		return slot;
+	}
+
+	cost(slot: number) {
+		return Math.max(
+			1,
+			(this.bounds[slot * 2 + 1] ?? 0) - (this.bounds[slot * 2] ?? 0),
+		);
+	}
+
+	discard(slot: number, count: number) {
+		if (this.cost(slot) === count) {
+			this.flags[slot] = 0;
+			this.live--;
+			return;
+		}
+		const position = slot * 2;
+		const start = (this.bounds[position] ?? 0) + count;
+		this.flags[slot] = (this.flags[slot] ?? 0) | truncated;
+		this.bounds[position] = start;
+		// A dedicated large line can release its discarded prefix while it is still retained.
+		if (this.used > bytesPerBlock && start >= this.bytes.length / 2) {
+			this.bytes = Buffer.copyBytesFrom(this.bytes.subarray(start, this.used));
+			this.used -= start;
+			this.bounds[position] = 0;
+			this.bounds[position + 1] = this.used;
+		}
+	}
+
+	read(slot: number): LogLine | undefined {
+		const flags = this.flags[slot] ?? 0;
+		if (!(flags & present)) return undefined;
+		let start = this.bounds[slot * 2] ?? 0;
+		const end = this.bounds[slot * 2 + 1] ?? 0;
+		const partial = Boolean(flags & truncated);
+		// Skip leading continuation bytes if the cutoff bisected a character.
+		if (partial) {
+			while (start < end && ((this.bytes[start] ?? 0) & 0xc0) === 0x80) start++;
+		}
+		return {
+			offset: this.offset + slot,
+			stream: flags & stderr ? "stderr" : "stdout",
+			message: this.bytes.toString("utf8", start, end),
+			...(partial ? { truncated: true } : {}),
+		};
+	}
+}
+
+interface PendingLine {
 	fragments: Set<Fragment>;
 	truncated: boolean;
-	offset?: number;
 	cr?: Fragment;
 }
 
@@ -25,37 +129,38 @@ interface Link {
 }
 
 interface Fragment extends Link {
-	kind: "fragment";
-	line: Line;
+	kind: "pending";
+	line: PendingLine;
 	bytes: Buffer;
 	cost: number;
 }
 
-interface EmptyRun extends Link {
-	kind: "empty";
-	offset: number;
-	length: number;
-	skipped: number;
-	stream: Stream;
-	alternate?: Uint8Array;
+interface Span extends Link {
+	kind: "span";
+	block: LineBlock;
+	first: number;
+	end: number;
 }
 
-type Retained = Fragment | EmptyRun;
-type Completed = { kind: "line"; stream: Stream; line: Line } | EmptyRun;
+interface Part extends Link {
+	kind: "part";
+	block: LineBlock;
+	slot: number;
+	cost: number;
+}
 
-// Consecutive empty lines share an eviction entry and an offset index entry.
-// Mixed streams within a run use a bit per line.
-const emptyRunSize = 1024;
+type Retained = Fragment | Span | Part;
 
-function pendingLine(): Line {
+function pendingLine(): PendingLine {
 	return { fragments: new Set(), truncated: false };
 }
 
+const empty = Buffer.alloc(0);
 const carriageReturn = Buffer.from("\r");
 
 export class JobLogs {
 	private readonly pending = { stdout: pendingLine(), stderr: pendingLine() };
-	private readonly lines = new Map<number, Completed>();
+	private readonly blocks: LineBlock[] = [];
 	private readonly limit: number;
 	private readonly onLine: (line: LogLine) => void;
 	private first?: Retained;
@@ -69,40 +174,42 @@ export class JobLogs {
 	}
 
 	write(stream: Stream, chunk: Buffer) {
+		const line = this.pending[stream];
 		let start = 0;
 		for (
 			let end = chunk.indexOf(10);
 			end !== -1;
 			end = chunk.indexOf(10, start)
 		) {
-			if (end > start)
-				this.fragment(this.pending[stream], chunk.subarray(start, end));
-			this.finishLine(stream);
+			if (!line.fragments.size && !line.truncated) {
+				const textEnd = end > start && chunk[end - 1] === 13 ? end - 1 : end;
+				this.complete(stream, chunk.subarray(start, textEnd));
+			} else {
+				if (end > start) this.fragment(line, chunk.subarray(start, end));
+				this.finishPending(stream);
+			}
 			start = end + 1;
 		}
-		if (start < chunk.length)
-			this.fragment(this.pending[stream], chunk.subarray(start));
+		if (start < chunk.length) this.fragment(line, chunk.subarray(start));
 	}
 
 	end(stream: Stream) {
 		const line = this.pending[stream];
 		this.resolveCR(line, true);
-		if (line.fragments.size || line.truncated) this.finishLine(stream);
+		if (line.fragments.size || line.truncated) this.finishPending(stream);
 	}
 
-	private fragment(line: Line, bytes: Buffer) {
-		if (!bytes.length) return;
+	private fragment(line: PendingLine, bytes: Buffer) {
 		this.resolveCR(line, true);
 		const trailingCR = bytes.at(-1) === 13;
 		const text = trailingCR ? bytes.subarray(0, -1) : bytes;
-		if (text.length) this.append(line, Buffer.from(text), text.length);
-		// Keep the CR in receive order until the next chunk distinguishes
-		// literal content from a CRLF delimiter.
-		if (trailingCR) line.cr = this.append(line, carriageReturn, 0);
+		if (text.length) this.appendFragment(line, Buffer.from(text), text.length);
+		// Preserve the position of a CR until the next byte distinguishes content from a delimiter.
+		if (trailingCR) line.cr = this.appendFragment(line, carriageReturn, 0);
 		this.trim();
 	}
 
-	private resolveCR(line: Line, literal: boolean) {
+	private resolveCR(line: PendingLine, literal: boolean) {
 		const cr = line.cr;
 		if (!cr) return;
 		line.cr = undefined;
@@ -110,24 +217,28 @@ export class JobLogs {
 			cr.cost = 1;
 			this.size++;
 		} else {
-			this.remove(cr);
+			this.unlink(cr);
+			line.fragments.delete(cr);
 		}
 		this.trim();
 	}
 
-	private append(line: Line, bytes: Buffer, cost: number) {
-		const fragment: Fragment = { kind: "fragment", line, bytes, cost };
+	private appendFragment(line: PendingLine, bytes: Buffer, cost: number) {
+		const fragment: Fragment = { kind: "pending", line, bytes, cost };
 		this.link(fragment);
 		line.fragments.add(fragment);
 		this.size += cost;
 		return fragment;
 	}
 
-	private link(entry: Retained) {
-		entry.previous = this.last;
-		if (this.last) this.last.next = entry;
+	private link(entry: Retained, next?: Retained) {
+		const previous = next ? next.previous : this.last;
+		entry.previous = previous;
+		entry.next = next;
+		if (previous) previous.next = entry;
 		else this.first = entry;
-		this.last = entry;
+		if (next) next.previous = entry;
+		else this.last = entry;
 	}
 
 	private unlink({ previous, next }: Retained) {
@@ -137,101 +248,114 @@ export class JobLogs {
 		else this.last = previous;
 	}
 
-	private remove(fragment: Fragment) {
-		const { line } = fragment;
-		this.unlink(fragment);
-		line.fragments.delete(fragment);
-		this.size -= fragment.cost;
-		if (line.offset !== undefined && line.fragments.size === 0)
-			this.lines.delete(line.offset);
-	}
-
 	private trim() {
-		for (
-			let entry = this.first;
-			entry && this.size > this.limit;
-			entry = entry.next
-		) {
-			const excess = this.size - this.limit;
-			if (entry.kind === "empty") {
-				const discarded = Math.min(excess, entry.length - entry.skipped);
-				entry.skipped += discarded;
-				this.size -= discarded;
-				if (entry.skipped === entry.length) {
-					this.unlink(entry);
-					this.lines.delete(entry.offset);
+		let entry = this.first;
+		while (entry && this.size > this.limit) {
+			const cost =
+				entry.kind === "span" ? entry.block.cost(entry.first) : entry.cost;
+			const discarded = Math.min(this.size - this.limit, cost);
+			this.size -= discarded;
+			if (entry.kind === "pending") {
+				if (!cost) {
+					entry = entry.next;
+					continue;
 				}
-				continue;
-			}
-			if (entry.cost === 0) continue;
-			entry.line.truncated = true;
-			if (excess >= entry.cost) {
-				this.remove(entry);
+				entry.line.truncated = true;
+				if (discarded === cost) entry.line.fragments.delete(entry);
+				else {
+					entry.bytes = entry.bytes.subarray(discarded);
+					entry.cost -= discarded;
+				}
 			} else {
-				entry.bytes = entry.bytes.subarray(excess);
-				entry.cost -= excess;
-				this.size -= excess;
+				const slot = entry.kind === "span" ? entry.first : entry.slot;
+				entry.block.discard(slot, discarded);
+				if (!entry.block.live)
+					this.blocks.splice(this.blocks.indexOf(entry.block), 1);
+				if (
+					entry.kind === "span" &&
+					discarded === cost &&
+					++entry.first < entry.end
+				)
+					continue;
+				if (entry.kind === "part") entry.cost -= discarded;
+			}
+			if (discarded === cost) {
+				this.unlink(entry);
+				entry = entry.next;
 			}
 		}
 	}
 
-	private finishLine(stream: Stream) {
+	private store(stream: Stream, bytes: Buffer, partial: boolean) {
+		const offset = this.nextOffset++;
+		let block = this.blocks.at(-1);
+		if (!block?.fits(offset, bytes.length)) {
+			block = new LineBlock(offset, bytes.length);
+			this.blocks.push(block);
+		}
+		return { block, slot: block.append(offset, stream, bytes, partial) };
+	}
+
+	private linkSpan(block: LineBlock, slot: number, next?: Retained) {
+		const previous = next ? next.previous : this.last;
+		if (
+			previous?.kind === "span" &&
+			previous.block === block &&
+			previous.end === slot
+		) {
+			previous.end++;
+		} else {
+			this.link({ kind: "span", block, first: slot, end: slot + 1 }, next);
+		}
+	}
+
+	private complete(stream: Stream, bytes: Buffer) {
+		const discarded = Math.max(0, bytes.length - this.limit);
+		const retained = discarded ? bytes.subarray(discarded) : bytes;
+		const { block, slot } = this.store(stream, retained, discarded > 0);
+		this.linkSpan(block, slot);
+		this.size += Math.max(1, retained.length);
+		this.trim();
+		this.emit(block, slot);
+	}
+
+	private finishPending(stream: Stream) {
 		const line = this.pending[stream];
 		this.resolveCR(line, false);
-		const offset = this.nextOffset++;
-		if (!line.fragments.size) {
-			// A fully discarded line advances the cursor without evicting newer bytes.
-			if (!line.truncated) this.finishEmptyLine(offset, stream);
-			line.truncated = false;
-			return;
+		const fragments = [...line.fragments];
+		if (fragments.length === 0) {
+			if (line.truncated) this.nextOffset++;
+			else this.complete(stream, empty);
+		} else {
+			const bytes = Buffer.concat(fragments.map((fragment) => fragment.bytes));
+			const { block, slot } = this.store(stream, bytes, line.truncated);
+			// A contiguous line needs one span. If the streams interleaved mid-line,
+			// keep the original eviction positions and share the packed body.
+			if (
+				fragments.every(
+					(fragment, index) =>
+						index === 0 || fragments[index - 1]?.next === fragment,
+				)
+			) {
+				const next = fragments.at(-1)?.next;
+				for (const fragment of fragments) this.unlink(fragment);
+				this.linkSpan(block, slot, next);
+			} else {
+				for (const fragment of fragments) {
+					const next = fragment.next;
+					this.unlink(fragment);
+					this.link({ kind: "part", block, slot, cost: fragment.cost }, next);
+				}
+			}
+			this.emit(block, slot);
 		}
-		line.offset = offset;
-		this.pending[stream] = pendingLine();
-		this.lines.set(offset, { kind: "line", stream, line });
-		this.onLine(this.format(offset, stream, line));
+		line.fragments.clear();
+		line.truncated = false;
 	}
 
-	private finishEmptyLine(offset: number, stream: Stream) {
-		let run = this.last;
-		if (
-			run?.kind !== "empty" ||
-			run.length === emptyRunSize ||
-			run.offset + run.length !== offset
-		) {
-			run = { kind: "empty", offset, length: 0, skipped: 0, stream };
-			this.link(run);
-			this.lines.set(offset, run);
-		}
-		if (stream !== run.stream) {
-			run.alternate ??= new Uint8Array(emptyRunSize / 8);
-			const index = run.length >> 3;
-			run.alternate[index] =
-				(run.alternate[index] ?? 0) | (1 << (run.length & 7));
-		}
-		run.length++;
-		this.size++;
-		this.trim();
-		this.onLine({ offset, stream, message: "" });
-	}
-
-	private format(offset: number, stream: Stream, line: Line): LogLine {
-		const bytes = Buffer.concat(
-			Array.from(line.fragments, (fragment) => fragment.bytes),
-		);
-		let start = 0;
-		// Skip leading continuation bytes if the cutoff bisected a character.
-		while (
-			line.truncated &&
-			start < bytes.length &&
-			((bytes[start] ?? 0) & 0xc0) === 0x80
-		)
-			start++;
-		return {
-			offset,
-			stream,
-			message: bytes.toString("utf8", start),
-			...(line.truncated ? { truncated: true } : {}),
-		};
+	private emit(block: LineBlock, slot: number) {
+		const line = block.read(slot);
+		if (line) this.onLine(line);
 	}
 
 	read(query: LogQuery) {
@@ -240,35 +364,34 @@ export class JobLogs {
 				? (query.offset ?? 0)
 				: Math.max(0, this.nextOffset - query.tail);
 		const lines: LogLine[] = [];
-		if (start >= this.nextOffset) {
+		if (start >= this.nextOffset)
 			return { lines, nextOffset: this.nextOffset, truncated: false };
+
+		let first = 0;
+		let end = this.blocks.length;
+		while (first < end) {
+			const middle = first + Math.floor((end - first) / 2);
+			const block = this.blocks[middle];
+			if (block && block.end <= start) first = middle + 1;
+			else end = middle;
 		}
-		for (const [offset, entry] of this.lines) {
-			if (entry.kind === "line") {
-				if (offset >= start)
-					lines.push(this.format(offset, entry.stream, entry.line));
-			} else {
-				const other = entry.stream === "stdout" ? "stderr" : "stdout";
-				for (
-					let position = Math.max(entry.skipped, start - offset);
-					position < entry.length;
-					position++
-				) {
-					const alternate =
-						(entry.alternate?.[position >> 3] ?? 0) & (1 << (position & 7));
-					lines.push({
-						offset: offset + position,
-						stream: alternate ? other : entry.stream,
-						message: "",
-					});
-				}
+		for (let index = first; index < this.blocks.length; index++) {
+			const block = this.blocks[index];
+			if (!block) break;
+			for (
+				let slot = Math.max(0, start - block.offset);
+				slot < block.end - block.offset;
+				slot++
+			) {
+				const line = block.read(slot);
+				if (line) lines.push(line);
 			}
 		}
 		return {
 			lines,
 			nextOffset: this.nextOffset,
 			truncated:
-				lines.length < Math.max(0, this.nextOffset - start) ||
+				lines.length < this.nextOffset - start ||
 				lines.some((line) => line.truncated),
 		};
 	}

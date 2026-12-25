@@ -170,3 +170,90 @@ test("reports missing offsets even when an earlier completed line remains", () =
 	expect(logs.read({ offset: 1 }).truncated).toBe(true);
 	expect(logs.read({ tail: 1 }).truncated).toBe(false);
 });
+
+test("reads a small delta beyond several blocks of short and empty rows", () => {
+	const history = 4103;
+	const logs = new JobLogs(16_384, () => {});
+	logs.write("stdout", Buffer.from("x\n".repeat(history)));
+	const cursor = logs.read({ tail: 0 }).nextOffset;
+	expect(cursor).toBe(history);
+	expect(logs.read({ offset: cursor })).toEqual({
+		lines: [],
+		nextOffset: cursor,
+		truncated: false,
+	});
+	logs.write("stderr", Buffer.from("\nk\n"));
+	logs.write("stdout", Buffer.from("世\n"));
+	const delta = [
+		{ offset: cursor, stream: "stderr", message: "" },
+		{ offset: cursor + 1, stream: "stderr", message: "k" },
+		{ offset: cursor + 2, stream: "stdout", message: "世" },
+	];
+	expect(logs.read({ offset: cursor })).toEqual({
+		lines: delta,
+		nextOffset: cursor + 3,
+		truncated: false,
+	});
+	expect(logs.read({ tail: 3 })).toEqual(logs.read({ offset: cursor }));
+	expect(logs.read({ offset: cursor + 3 })).toEqual({
+		lines: [],
+		nextOffset: cursor + 3,
+		truncated: false,
+	});
+	expect(logs.read({}).lines[0]).toEqual({
+		offset: 0,
+		stream: "stdout",
+		message: "x",
+	});
+});
+
+test("evicts the original fragments of interleaved lines after both are packed", () => {
+	const logs = new JobLogs(10, () => {});
+	logs.write("stdout", Buffer.from("abc"));
+	logs.write("stderr", Buffer.from("12"));
+	logs.write("stdout", Buffer.from("def\n"));
+	logs.write("stderr", Buffer.from("34\n"));
+	logs.write("stdout", Buffer.from("XYZ\nba\n"));
+	expect(logs.read({})).toEqual({
+		lines: [
+			{ offset: 0, stream: "stdout", message: "def", truncated: true },
+			{ offset: 1, stream: "stderr", message: "34", truncated: true },
+			{ offset: 2, stream: "stdout", message: "XYZ" },
+			{ offset: 3, stream: "stdout", message: "ba" },
+		],
+		nextOffset: 4,
+		truncated: true,
+	});
+	logs.write("stderr", Buffer.from(`${"Z".repeat(10)}\n`));
+	expect(logs.read({ offset: 3 })).toEqual({
+		lines: [{ offset: 4, stream: "stderr", message: "Z".repeat(10) }],
+		nextOffset: 5,
+		truncated: true,
+	});
+});
+
+test("evicts complete blocks and keeps the suffix of an older large line", () => {
+	const logs = new JobLogs(70_000, () => {});
+	logs.write("stdout", Buffer.from("a\n".repeat(4099)));
+	logs.write("stderr", Buffer.from(`${"b".repeat(70_000)}\n`));
+	logs.write("stdout", Buffer.from(`${"c".repeat(50_000)}\n`));
+	const last = [
+		{
+			offset: 4099,
+			stream: "stderr",
+			message: "b".repeat(20_000),
+			truncated: true,
+		},
+		{ offset: 4100, stream: "stdout", message: "c".repeat(50_000) },
+	];
+	expect(logs.read({})).toEqual({
+		lines: last,
+		nextOffset: 4101,
+		truncated: true,
+	});
+	expect(logs.read({ tail: 1 })).toEqual({
+		lines: last.slice(1),
+		nextOffset: 4101,
+		truncated: false,
+	});
+});
