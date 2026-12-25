@@ -10,7 +10,7 @@ projects:
     justfile: /opt/example/justfile
 ```
 
-YAML で必須のセクションは `projects` のみです。別途、起動環境に空でない `JUSTAWAY_TOKEN` を設定します。トークンは YAML に保存しません。
+YAML で必須のセクションは `projects` のみです。別途、起動環境に空でない `JUSTAWAY_TOKEN` を設定します。トークンには印字可能な ASCII 文字を使い、先頭と末尾に空白がある値は起動時に拒否します。トークンは YAML に保存しません。
 
 ## 設定例
 
@@ -48,7 +48,7 @@ projects:
 | `server.logLevel` | 構造化ログの最低出力レベル |
 | `jobs.retention` | 完了から履歴を破棄するまでの時間 |
 | `jobs.maxJobs` | 全プロジェクト合計の完了済みジョブ保持数。超過時は完了の古い順に破棄する |
-| `jobs.maxLogSize` | ジョブごとのメモリ内ログのバイト上限。標準出力と標準エラーの合計。上限に達したら古い出力から捨てる |
+| `jobs.maxLogSize` | ジョブごとのメモリ内ログのバイト上限。標準出力と標準エラーの合計。上限を超えたら、改行待ちの断片と確定済みの行を通じて、受信の古いバイトから捨てる |
 | `defaults.expose.group` | API で公開するグループ名 |
 | `defaults.timeout` | 実行開始からの制限時間。キュー待ちと HTTP の待機時間は含まない |
 | `projects.<name>.justfile` | 実行環境から見えるファイルの絶対パス。プロジェクトごとに必須 |

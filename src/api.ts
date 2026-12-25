@@ -61,7 +61,9 @@ export function createApp(jobs: Jobs, token: string, logger: Logger) {
 		logger.info({ requestId, method: context.req.method }, "Request received");
 		if (context.req.path !== "/health") {
 			const authorization = context.req.header("Authorization");
-			const supplied = authorization?.match(/^Bearer (.+)$/i)?.[1];
+			const supplied = /^Bearer /i.test(authorization ?? "")
+				? authorization?.slice("Bearer ".length)
+				: undefined;
 			if (
 				supplied === undefined ||
 				!timingSafeEqual(digest, tokenDigest(supplied))

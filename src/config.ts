@@ -94,6 +94,11 @@ export interface Project {
 export function parseConfig(source: string, token: string | undefined) {
 	if (!token?.trim())
 		throw new Error("JUSTAWAY_TOKEN must be set and non-empty.");
+	if (token !== token.trim() || !/^[ -~]+$/.test(token)) {
+		throw new Error(
+			"JUSTAWAY_TOKEN must contain printable ASCII and have no leading or trailing whitespace.",
+		);
+	}
 	const document = configSchema.parse(parse(source));
 	const projects = new Map<string, Project>();
 	for (const [name, project] of document.projects) {

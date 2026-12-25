@@ -2,11 +2,15 @@ FROM docker:29-cli AS docker-cli
 
 FROM node:26-bookworm-slim AS build
 WORKDIR /app
-RUN npm install --global pnpm@11.3.0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install --global pnpm@11.3.0
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY tsconfig.json ./
 COPY src ./src
+COPY native ./native
 RUN pnpm build && pnpm prune --prod
 
 FROM debian:bookworm-slim AS just-download

@@ -2,7 +2,7 @@ import { randomUUIDv7 } from "node:crypto";
 import type { Logger } from "pino";
 import type { Config, Project } from "./config.ts";
 import { ApiError, notFound } from "./errors.ts";
-import { executeRecipe, listRecipes } from "./just.ts";
+import { executeRecipe, listRecipes, UnconfirmedCleanup } from "./just.ts";
 import { JobLogs, type LogQuery } from "./logs.ts";
 import { schedule } from "./timer.ts";
 
@@ -40,9 +40,12 @@ interface ProjectQueue {
 	acceptances: Promise<void>;
 	queued: JobRecord[];
 	processing?: Promise<void>;
+	cleanupUnconfirmed?: true;
 }
 
 const maxWaiting = 10;
+const unconfirmedPreviousJob =
+	"The previous job's local processes could not be confirmed stopped.";
 
 export class Jobs {
 	private readonly projects: Map<string, ProjectQueue>;
@@ -118,6 +121,9 @@ export class Jobs {
 					"The server is stopping.",
 				);
 			}
+			if (queue.cleanupUnconfirmed) {
+				throw new ApiError(503, "project_unavailable", unconfirmedPreviousJob);
+			}
 			if (!recipes.some(({ name }) => name === recipe))
 				throw notFound("Unknown recipe.");
 
@@ -177,6 +183,11 @@ export class Jobs {
 			for (let record = queue.queued[0]; record; record = queue.queued[0]) {
 				const { job } = record;
 				let preflightError: string | null = null;
+				if (queue.cleanupUnconfirmed) {
+					queue.queued.shift();
+					this.finish(record, "failed", null, unconfirmedPreviousJob, null);
+					continue;
+				}
 				try {
 					this.shutdown.signal.throwIfAborted();
 					const recipes = await this.inspect(job.project, queue.project, {
@@ -231,12 +242,16 @@ export class Jobs {
 						);
 					}
 				} catch (err) {
+					if (err instanceof UnconfirmedCleanup)
+						queue.cleanupUnconfirmed = true;
 					this.logger.error({ jobId: job.id, err }, "Could not execute recipe");
 					this.finish(
 						record,
 						"failed",
 						null,
-						"Could not execute the recipe.",
+						err instanceof UnconfirmedCleanup
+							? err.message
+							: "Could not execute the recipe.",
 						Math.round(performance.now() - started),
 					);
 				}

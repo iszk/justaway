@@ -12,70 +12,34 @@ export interface LogQuery {
 	offset?: number;
 }
 
-const emptyChunk = Buffer.alloc(0);
-const carriageReturn = Buffer.from("\r");
-
-class PendingLine {
-	private chunks: Buffer[] = [];
-	private head = 0;
-	length = 0;
-	truncated = false;
-	trailingCR = false;
-
-	append(bytes: Buffer) {
-		if (!bytes.length) return;
-		this.chunks.push(Buffer.from(bytes));
-		this.length += bytes.length;
-	}
-
-	discard(count: number) {
-		if (count === 0) return;
-		this.length -= count;
-		this.truncated = true;
-		while (count > 0) {
-			const chunk = this.chunks[this.head];
-			if (!chunk) throw new Error("Pending log length is inconsistent.");
-			if (count < chunk.length) {
-				this.chunks[this.head] = chunk.subarray(count);
-				break;
-			}
-			count -= chunk.length;
-			this.chunks[this.head] = emptyChunk;
-			this.head++;
-		}
-		if (
-			this.head === this.chunks.length ||
-			(this.head >= 64 && this.head * 2 >= this.chunks.length)
-		) {
-			this.chunks = this.chunks.slice(this.head);
-			this.head = 0;
-		}
-	}
-
-	take() {
-		const bytes = Buffer.concat(this.chunks.slice(this.head), this.length);
-		this.chunks = [];
-		this.head = 0;
-		this.length = 0;
-		this.trailingCR = false;
-		const truncated = this.truncated;
-		this.truncated = false;
-		return { bytes, truncated };
-	}
+interface Line {
+	fragments: Set<Fragment>;
+	truncated: boolean;
+	offset?: number;
+	cr?: Fragment;
 }
 
+interface Fragment {
+	line: Line;
+	bytes: Buffer;
+	cost: number;
+	previous?: Fragment;
+	next?: Fragment;
+}
+
+function pendingLine(): Line {
+	return { fragments: new Set(), truncated: false };
+}
+
+const carriageReturn = Buffer.from("\r");
+
 export class JobLogs {
-	private readonly pending = {
-		stdout: new PendingLine(),
-		stderr: new PendingLine(),
-	};
-	private readonly lines = new Map<
-		number,
-		{ stream: Stream; bytes: Buffer; truncated: boolean }
-	>();
-	private firstOffset = 0;
+	private readonly pending = { stdout: pendingLine(), stderr: pendingLine() };
+	private readonly lines = new Map<number, { stream: Stream; line: Line }>();
+	private first?: Fragment;
+	private last?: Fragment;
+	private size = 0;
 	private nextOffset = 0;
-	private lineBytes = 0;
 
 	constructor(
 		private readonly limit: number,
@@ -89,90 +53,114 @@ export class JobLogs {
 			end !== -1;
 			end = chunk.indexOf(10, start)
 		) {
-			this.fragment(stream, chunk.subarray(start, end));
+			this.fragment(this.pending[stream], chunk.subarray(start, end));
 			this.finishLine(stream);
 			start = end + 1;
 		}
-		this.fragment(stream, chunk.subarray(start));
+		this.fragment(this.pending[stream], chunk.subarray(start));
 	}
 
 	end(stream: Stream) {
-		const pending = this.pending[stream];
-		if (pending.trailingCR) this.append(stream, carriageReturn);
-		if (pending.length || pending.truncated) this.finishLine(stream);
+		const line = this.pending[stream];
+		this.resolveCR(line, true);
+		if (line.fragments.size || line.truncated) this.finishLine(stream);
 	}
 
-	private fragment(stream: Stream, bytes: Buffer) {
+	private fragment(line: Line, bytes: Buffer) {
 		if (!bytes.length) return;
-		const pending = this.pending[stream];
-		if (pending.trailingCR) this.append(stream, carriageReturn);
-		pending.trailingCR = bytes.at(-1) === 13;
-		this.append(stream, pending.trailingCR ? bytes.subarray(0, -1) : bytes);
+		this.resolveCR(line, true);
+		const trailingCR = bytes.at(-1) === 13;
+		const text = trailingCR ? bytes.subarray(0, -1) : bytes;
+		if (text.length) this.append(line, Buffer.from(text), text.length);
+		// Keep the CR in receive order until the next chunk distinguishes
+		// literal content from a CRLF delimiter.
+		if (trailingCR) line.cr = this.append(line, carriageReturn, 0);
+		this.trim();
 	}
 
-	private append(stream: Stream, bytes: Buffer) {
-		const pending = this.pending[stream];
-		const discard = this.makeRoom(stream, bytes.length);
-		if (discard) pending.truncated = true;
-		pending.append(bytes.subarray(discard));
-	}
-
-	private makeRoom(stream: Stream, incomingBytes: number) {
-		const current = this.pending[stream];
-		const other = this.pending[stream === "stdout" ? "stderr" : "stdout"];
-		let overflow = Math.max(
-			0,
-			this.lineBytes +
-				current.length +
-				other.length +
-				incomingBytes -
-				this.limit,
-		);
-		while (overflow > 0 && this.firstOffset < this.nextOffset) {
-			const offset = this.firstOffset++;
-			const line = this.lines.get(offset);
-			if (!line) throw new Error("Retained log offsets are inconsistent.");
-			const cost = Math.max(1, line.bytes.length);
-			this.lines.delete(offset);
-			this.lineBytes -= cost;
-			overflow -= cost;
+	private resolveCR(line: Line, literal: boolean) {
+		const cr = line.cr;
+		if (!cr) return;
+		line.cr = undefined;
+		if (literal) {
+			cr.cost = 1;
+			this.size++;
+		} else {
+			this.remove(cr);
 		}
-		const fromOther = Math.min(Math.max(0, overflow), other.length);
-		other.discard(fromOther);
-		overflow -= fromOther;
-		const fromCurrent = Math.min(Math.max(0, overflow), current.length);
-		current.discard(fromCurrent);
-		return Math.max(0, overflow - fromCurrent);
+		this.trim();
+	}
+
+	private append(line: Line, bytes: Buffer, cost: number) {
+		const fragment: Fragment = { line, bytes, cost, previous: this.last };
+		if (this.last) this.last.next = fragment;
+		else this.first = fragment;
+		this.last = fragment;
+		line.fragments.add(fragment);
+		this.size += cost;
+		return fragment;
+	}
+
+	private remove(fragment: Fragment) {
+		const { line, previous, next } = fragment;
+		if (previous) previous.next = next;
+		else this.first = next;
+		if (next) next.previous = previous;
+		else this.last = previous;
+		line.fragments.delete(fragment);
+		this.size -= fragment.cost;
+		if (line.offset !== undefined && line.fragments.size === 0)
+			this.lines.delete(line.offset);
+	}
+
+	private trim() {
+		for (
+			let fragment = this.first;
+			fragment && this.size > this.limit;
+			fragment = fragment.next
+		) {
+			if (fragment.cost === 0) continue;
+			const excess = this.size - this.limit;
+			fragment.line.truncated = true;
+			if (excess >= fragment.cost) {
+				this.remove(fragment);
+			} else {
+				fragment.bytes = fragment.bytes.subarray(excess);
+				fragment.cost -= excess;
+				this.size -= excess;
+			}
+		}
 	}
 
 	private finishLine(stream: Stream) {
-		const { bytes, truncated } = this.pending[stream].take();
+		const line = this.pending[stream];
+		this.resolveCR(line, false);
+		const offset = this.nextOffset++;
+		line.offset = offset;
+		this.pending[stream] = pendingLine();
+		this.lines.set(offset, { stream, line });
+		// Charge empty lines one byte so empty output cannot grow storage without bound.
+		if (!line.fragments.size) this.append(line, Buffer.alloc(0), 1);
+		this.trim();
+		this.onLine(this.format(offset, stream, line));
+	}
+
+	private format(offset: number, stream: Stream, line: Line): LogLine {
+		const bytes = Buffer.concat(
+			Array.from(line.fragments, (fragment) => fragment.bytes),
+		);
 		let start = 0;
-		// A byte-based cutoff can bisect a UTF-8 character.
+		// Skip leading continuation bytes if the cutoff bisected a character.
 		while (
-			truncated &&
+			line.truncated &&
 			start < bytes.length &&
 			((bytes[start] ?? 0) & 0xc0) === 0x80
 		)
 			start++;
-		const retained = bytes.subarray(start);
-		const cost = Math.max(1, retained.length);
-		this.makeRoom(stream, cost);
-		const offset = this.nextOffset++;
-		const line = { stream, bytes: retained, truncated };
-		this.lines.set(offset, line);
-		this.lineBytes += cost;
-		this.onLine(this.format(offset, line));
-	}
-
-	private format(
-		offset: number,
-		line: { stream: Stream; bytes: Buffer; truncated: boolean },
-	): LogLine {
 		return {
 			offset,
-			stream: line.stream,
-			message: line.bytes.toString("utf8"),
+			stream,
+			message: bytes.toString("utf8", start),
 			...(line.truncated ? { truncated: true } : {}),
 		};
 	}
@@ -183,18 +171,15 @@ export class JobLogs {
 				? (query.offset ?? 0)
 				: Math.max(0, this.nextOffset - query.tail);
 		const lines: LogLine[] = [];
-		let truncated = start < this.firstOffset;
-		for (
-			let offset = Math.max(start, this.firstOffset);
-			offset < this.nextOffset;
-			offset++
-		) {
-			const entry = this.lines.get(offset);
-			if (!entry) throw new Error("Retained log offsets are inconsistent.");
-			const line = this.format(offset, entry);
-			lines.push(line);
-			if (line.truncated) truncated = true;
+		for (const [offset, { stream, line }] of this.lines) {
+			if (offset >= start) lines.push(this.format(offset, stream, line));
 		}
-		return { lines, nextOffset: this.nextOffset, truncated };
+		return {
+			lines,
+			nextOffset: this.nextOffset,
+			truncated:
+				lines.length < Math.max(0, this.nextOffset - start) ||
+				lines.some((line) => line.truncated),
+		};
 	}
 }

@@ -16,7 +16,10 @@ test("caps partial stdout and stderr together and preserves UTF-8 suffix and off
 	});
 	logs.end("stdout");
 	expect(logs.read({ offset: 0 })).toEqual({
-		lines: [{ offset: 2, stream: "stdout", message: "", truncated: true }],
+		lines: [
+			{ offset: 1, stream: "stderr", message: "い", truncated: true },
+			{ offset: 2, stream: "stdout", message: "", truncated: true },
+		],
 		nextOffset: 3,
 		truncated: true,
 	});
@@ -58,4 +61,39 @@ test("recognizes CRLF when the line ending is split across reads", () => {
 		nextOffset: 1,
 		truncated: false,
 	});
+});
+
+test("evicts bytes across incomplete and completed lines in receive order", () => {
+	const logs = new JobLogs(6, () => {});
+	logs.write("stdout", Buffer.from("abc"));
+	logs.write("stderr", Buffer.from("DEFG"));
+	logs.write("stdout", Buffer.from("h\n"));
+	logs.write("stderr", Buffer.from("\n"));
+	expect(logs.read({})).toEqual({
+		lines: [
+			{ offset: 0, stream: "stdout", message: "ch", truncated: true },
+			{ offset: 1, stream: "stderr", message: "DEFG" },
+		],
+		nextOffset: 2,
+		truncated: true,
+	});
+	expect(logs.read({ offset: 1 }).truncated).toBe(false);
+});
+
+test("reports missing offsets even when an earlier completed line remains", () => {
+	const logs = new JobLogs(4, () => {});
+	logs.write("stdout", Buffer.from("abc"));
+	logs.write("stderr", Buffer.from("D\n"));
+	logs.write("stdout", Buffer.from("\n"));
+	logs.write("stderr", Buffer.from("HJK\n"));
+	expect(logs.read({})).toEqual({
+		lines: [
+			{ offset: 0, stream: "stderr", message: "D" },
+			{ offset: 2, stream: "stderr", message: "HJK" },
+		],
+		nextOffset: 3,
+		truncated: true,
+	});
+	expect(logs.read({ offset: 1 }).truncated).toBe(true);
+	expect(logs.read({ tail: 1 }).truncated).toBe(false);
 });

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -360,55 +361,101 @@ test("uses new definitions at each check and does not run revoked jobs or cancel
 	);
 });
 
-test("waits for timeout process-group cleanup before running the next job", async () => {
+test.each(["inherited", "detached"])(
+	"reaps a separate session with %s pipes before starting the next job",
+	async (stdio) => {
+		const unrelated = spawn("sleep", ["20"], { stdio: "ignore" });
+		cleanup.push(() => {
+			unrelated.kill();
+		});
+		const redirect = stdio === "detached" ? "</dev/null >/dev/null 2>&1 " : "";
+		const app = await fixture(
+			[
+				group,
+				"stubborn:",
+				"    #!/usr/bin/env bash",
+				`    setsid bash -c 'trap "" TERM; echo $$ > child.pid; exec sleep 30' ${redirect}&`,
+				// Let the just leader exit while the separate-session child is alive.
+				"    while [ ! -s child.pid ]; do sleep 0.01; done",
+				"",
+				recipe(
+					"next",
+					'test ! -e "/proc/$(cat child.pid)/stat"; test $? -eq 0 && echo processed',
+				),
+			].join("\n"),
+			{ config: { defaults: { timeout: "1s" } } },
+		);
+		const first = await app.run("stubborn");
+		await app.until(first.body.id, "running");
+		const next = await app.run("next");
+		await app.until(next.body.id, "succeeded");
+		const timed = (await app.get(first.body.id)).body;
+		expect(timed).toMatchObject({
+			status: "timed_out",
+			error: expect.any(String),
+		});
+		expect(
+			(await app.get(next.body.id)).body.startedAt >= timed.finishedAt,
+		).toBe(true);
+		const pid = (
+			await readFile(join(app.root, "a", "child.pid"), "utf8")
+		).trim();
+		await expect(readFile(`/proc/${pid}/stat`)).rejects.toHaveProperty(
+			"code",
+			"ENOENT",
+		);
+		expect(unrelated.exitCode).toBeNull();
+		expect(unrelated.signalCode).toBeNull();
+		expect(app.records).toContainEqual(
+			expect.objectContaining({
+				jobId: first.body.id,
+				level: 40,
+				status: "timed_out",
+			}),
+		);
+	},
+);
+
+test("does not wait for inherited pipes or start the next job after the supervisor crashes", async () => {
 	const app = await fixture(
 		[
 			group,
-			"stubborn:",
+			"crash:",
 			"    #!/usr/bin/env bash",
-			"    bash -c 'trap \"\" TERM; echo $$ > child.pid; while :; do sleep 1; done' &",
-			"    wait",
+			"    pid=$PPID",
+			'    while [[ "$(cat /proc/$pid/comm)" != job-supervisor ]]; do',
+			"      pid=$(awk '/^PPid:/ {print $2}' /proc/$pid/status)",
+			"      [[ $pid -gt 1 ]] || exit 1",
+			"    done",
+			"    echo $pid > supervisor.pid",
+			"    exec sleep 5",
 			"",
-			recipe("next", "echo processed"),
+			recipe("next", "touch unexpectedly-ran"),
 		].join("\n"),
-		{ config: { defaults: { timeout: "1s" } } },
+		{ config: { defaults: { timeout: "10s" } } },
 	);
-	const first = await app.run("stubborn");
-	await app.until(first.body.id, "running");
+	const first = await app.run("crash");
+	const supervisorFile = join(app.root, "a", "supervisor.pid");
+	await expect
+		.poll(() => readFile(supervisorFile, "utf8").catch(() => ""), {
+			timeout: 2_000,
+		})
+		.toMatch(/^\d+\n$/);
 	const next = await app.run("next");
-	await app.until(next.body.id, "succeeded");
-	const timed = (await app.get(first.body.id)).body;
-	expect(timed).toMatchObject({
-		status: "timed_out",
-		error: expect.any(String),
+	const supervisorPid = Number(await readFile(supervisorFile, "utf8"));
+	process.kill(supervisorPid, "SIGKILL");
+	await app.until(first.body.id, "failed");
+	expect((await app.get(first.body.id)).body.error).toMatch(
+		/Could not confirm/,
+	);
+	expect((await app.get(next.body.id)).body).toMatchObject({
+		status: "failed",
+		startedAt: null,
 	});
-	expect((await app.get(next.body.id)).body.startedAt >= timed.finishedAt).toBe(
-		true,
-	);
-	const child = (
-		await readFile(join(app.root, "a", "child.pid"), "utf8")
-	).trim();
-	if (process.platform === "linux") {
-		const stat = await readFile(`/proc/${child}/stat`, "utf8").catch(
-			(error: NodeJS.ErrnoException) => {
-				if (error.code !== "ENOENT") throw error;
-				return "";
-			},
-		);
-		if (stat)
-			expect(
-				stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3),
-			).toBe("Z");
-	} else {
-		expect(() => process.kill(Number(child), 0)).toThrow();
-	}
-	expect(app.records).toContainEqual(
-		expect.objectContaining({
-			jobId: first.body.id,
-			level: 40,
-			status: "timed_out",
-		}),
-	);
+	expect((await app.run("next")).response.status).toBe(503);
+	await expect(
+		readFile(join(app.root, "a", "unexpectedly-ran")),
+	).rejects.toHaveProperty("code", "ENOENT");
 });
 
 test("reports retained log ranges and enforces history length, expiry, and restart loss", async () => {
@@ -431,7 +478,15 @@ test("reports retained log ranges and enforces history length, expiry, and resta
 		truncated: false,
 	});
 	expect((await app.logs(id, "?offset=1")).body).toEqual({
-		lines: [{ offset: 3, stream: "stdout", message: "end" }],
+		lines: [
+			{
+				offset: 2,
+				stream: "stdout",
+				message: "defghijklmnop",
+				truncated: true,
+			},
+			{ offset: 3, stream: "stdout", message: "end" },
+		],
 		nextOffset: 4,
 		truncated: true,
 	});

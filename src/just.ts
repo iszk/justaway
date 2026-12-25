@@ -1,7 +1,9 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { Project } from "./config.ts";
 import type { JobLogs } from "./logs.ts";
@@ -28,41 +30,45 @@ export interface Recipe {
 	description: string | null;
 }
 
-function spawnJust(
-	project: Project,
-	args: readonly string[],
-	detached = false,
-	signal?: AbortSignal,
-) {
+const supervisor = fileURLToPath(
+	new URL("../dist/job-supervisor", import.meta.url),
+);
+
+function invocation(project: Project, args: readonly string[]) {
 	const directory = dirname(project.justfile);
 	const env = Object.fromEntries(
 		Object.entries(process.env).filter(
 			([name]) => !name.startsWith("JUSTAWAY_"),
 		),
 	);
-	return spawn(
-		"just",
-		["--justfile", project.justfile, "--working-directory", directory, ...args],
-		{
-			cwd: directory,
-			env,
-			detached,
-			signal,
-			stdio: ["ignore", "pipe", "pipe"],
-		},
-	);
+	return {
+		args: [
+			"--justfile",
+			project.justfile,
+			"--working-directory",
+			directory,
+			...args,
+		],
+		cwd: directory,
+		env,
+	};
 }
 
 export async function listRecipes(
 	project: Project,
 	signal: AbortSignal,
 ): Promise<Recipe[]> {
-	const child = spawnJust(
-		project,
-		["--dump", "--dump-format", "json"],
-		false,
+	const { args, cwd, env } = invocation(project, [
+		"--dump",
+		"--dump-format",
+		"json",
+	]);
+	const child = spawn("just", args, {
+		cwd,
+		env,
 		signal,
-	);
+		stdio: ["ignore", "pipe", "pipe"],
+	});
 	const output: Buffer[] = [];
 	const errors: Buffer[] = [];
 	child.stdout.on("data", (chunk: Buffer) => output.push(chunk));
@@ -95,42 +101,10 @@ export async function listRecipes(
 		.map((recipe) => ({ name: recipe.name, description: recipe.doc }));
 }
 
-function sendSignal(pid: number, signal: NodeJS.Signals | 0): boolean {
-	try {
-		process.kill(-pid, signal);
-		return true;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-		throw error;
+export class UnconfirmedCleanup extends Error {
+	constructor() {
+		super("Could not confirm that the recipe's local processes stopped.");
 	}
-}
-
-async function groupIsRunning(pid: number) {
-	if (!sendSignal(pid, 0)) return false;
-	if (process.platform !== "linux") return true;
-	// A Linux process group can outlive all its executing processes when PID 1
-	// hasn't reaped their zombies. Zombies can no longer perform any work.
-	for (const entry of await readdir("/proc")) {
-		if (!/^\d+$/.test(entry)) continue;
-		try {
-			const stat = await readFile(`/proc/${entry}/stat`, "utf8");
-			const [state, , group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-			if (Number(group) === pid && state !== "Z" && state !== "X") return true;
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "ENOENT" && code !== "ESRCH" && code !== "EACCES")
-				throw error;
-		}
-	}
-	return false;
-}
-
-async function stopProcessGroup(pid: number) {
-	if (!sendSignal(pid, "SIGTERM")) return;
-	const deadline = performance.now() + 250;
-	while (sendSignal(pid, 0) && performance.now() < deadline) await sleep(20);
-	while (sendSignal(pid, "SIGKILL") && (await groupIsRunning(pid)))
-		await sleep(20);
 }
 
 export interface Execution {
@@ -145,46 +119,91 @@ export async function executeRecipe(
 	logs: JobLogs,
 	shutdown: AbortSignal,
 ): Promise<Execution> {
-	const child = spawnJust(project, ["--", recipe], true);
-	child.stdout.on("data", (chunk: Buffer) => logs.write("stdout", chunk));
-	child.stderr.on("data", (chunk: Buffer) => logs.write("stderr", chunk));
-	child.stdout.once("end", () => logs.end("stdout"));
-	child.stderr.once("end", () => logs.end("stderr"));
-
-	let spawnError: Error | null = null;
-	let interrupted: "timeout" | "shutdown" | undefined;
-	let stopped: Promise<void> | undefined;
-	let cleanupError: unknown;
-	const interrupt = (reason: "timeout" | "shutdown") => {
-		if (interrupted || child.pid === undefined) return;
-		interrupted = reason;
-		stopped = stopProcessGroup(child.pid).catch((error: unknown) => {
-			cleanupError = error;
-		});
-	};
-	const finished = new Promise<{
-		code: number | null;
-		signal: NodeJS.Signals | null;
-	}>((resolve) => {
-		child.on("error", (error) => {
-			spawnError = error;
-		});
-		child.once("close", (code, signal) => resolve({ code, signal }));
+	shutdown.throwIfAborted();
+	const { args, cwd, env } = invocation(project, ["--", recipe]);
+	const child = spawn(supervisor, [String(project.timeout), "just", ...args], {
+		cwd,
+		env,
+		detached: true,
+		stdio: ["ignore", "pipe", "pipe", "pipe"],
 	});
-	const cancelTimeout = schedule(project.timeout, () => interrupt("timeout"));
-	const onShutdown = () => interrupt("shutdown");
-	shutdown.addEventListener("abort", onShutdown, { once: true });
-	if (shutdown.aborted) onShutdown();
-	const { code, signal } = await finished;
-	cancelTimeout();
-	shutdown.removeEventListener("abort", onShutdown);
-	await stopped;
-	if (cleanupError !== undefined) throw cleanupError;
+	const { stdout, stderr } = child;
+	const report = child.stdio[3];
+	assert(stdout && stderr && report instanceof Readable);
+	stdout.on("data", (chunk: Buffer) => logs.write("stdout", chunk));
+	stderr.on("data", (chunk: Buffer) => logs.write("stderr", chunk));
+	stdout.once("end", () => logs.end("stdout"));
+	stderr.once("end", () => logs.end("stderr"));
+	let status = "";
+	report.setEncoding("ascii").on("data", (chunk: string) => {
+		status += chunk;
+	});
 
-	return {
-		exitCode: code,
-		timedOut: interrupted === "timeout",
-		error:
-			spawnError ?? (signal ? new Error(`just exited on ${signal}.`) : null),
+	const exited = Promise.withResolvers<number | null>();
+	const closed = Promise.withResolvers<void>();
+	let spawnError: Error | undefined;
+	child.once("exit", (code) => exited.resolve(code));
+	child.once("close", () => closed.resolve());
+	child.on("error", (error) => {
+		if (child.pid === undefined) {
+			spawnError = error;
+			exited.resolve(null);
+		}
+	});
+
+	// A broken supervisor must not leave the API waiting for inherited pipes.
+	// Its own cleanup deadline is shorter than this watchdog.
+	const watchdog = () => {
+		child.kill("SIGKILL");
+		exited.resolve(null);
 	};
+	const cleanupAllowance = 3_000;
+	const cancelWatchdog = schedule(
+		Math.min(Number.MAX_SAFE_INTEGER, project.timeout + cleanupAllowance),
+		watchdog,
+	);
+	let cancelShutdownWatchdog: (() => void) | undefined;
+	const onShutdown = () => {
+		child.kill("SIGTERM");
+		cancelShutdownWatchdog = schedule(cleanupAllowance, watchdog);
+	};
+	shutdown.addEventListener("abort", onShutdown, { once: true });
+	try {
+		const code = await exited.promise;
+		if (code === 0)
+			await Promise.race([
+				closed.promise,
+				sleep(100, undefined, { ref: false }),
+			]);
+		if (spawnError)
+			return { exitCode: null, timedOut: false, error: spawnError };
+		const fields =
+			code === 0 &&
+			/^(exit|signal|timeout|shutdown|start_failed|cleanup_failed) (-?\d+)\n$/.exec(
+				status,
+			);
+		if (!fields || fields[1] === "cleanup_failed")
+			throw new UnconfirmedCleanup();
+		const exitCode = fields[2] === "-1" ? null : Number(fields[2]);
+		const errors: Record<string, string> = {
+			signal: "just exited on a signal.",
+			shutdown: "The server is stopping.",
+			start_failed: "Could not start the recipe supervisor.",
+		};
+		const error = fields[1] && errors[fields[1]];
+		return {
+			exitCode,
+			timedOut: fields[1] === "timeout",
+			error: error ? new Error(error) : null,
+		};
+	} finally {
+		cancelWatchdog();
+		cancelShutdownWatchdog?.();
+		shutdown.removeEventListener("abort", onShutdown);
+		stdout.destroy();
+		stderr.destroy();
+		report.destroy();
+		logs.end("stdout");
+		logs.end("stderr");
+	}
 }
