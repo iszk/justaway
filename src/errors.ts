@@ -8,13 +8,20 @@ type ErrorCode =
 	| "project_unavailable";
 
 export class ApiError extends Error {
+	readonly status: ErrorStatus;
+	readonly code: ErrorCode;
+	readonly jobId?: string;
+
 	constructor(
-		readonly status: ErrorStatus,
-		readonly code: ErrorCode,
+		status: ErrorStatus,
+		code: ErrorCode,
 		message: string,
-		readonly jobId?: string,
+		jobId?: string,
 	) {
 		super(message);
+		this.status = status;
+		this.code = code;
+		this.jobId = jobId;
 	}
 }
 

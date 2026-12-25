@@ -47,8 +47,16 @@ const maxWaiting = 10;
 const unconfirmedPreviousJob =
 	"The previous job's local processes could not be confirmed stopped.";
 
+function requireConfirmedCleanup(queue: ProjectQueue) {
+	if (queue.cleanupUnconfirmed) {
+		throw new ApiError(503, "project_unavailable", unconfirmedPreviousJob);
+	}
+}
+
 export class Jobs {
 	private readonly projects: Map<string, ProjectQueue>;
+	private readonly settings: Config["jobs"];
+	private readonly logger: Logger;
 	private readonly records = new Map<string, JobRecord>();
 	private readonly completed = new Map<string, number>();
 	private readonly shutdown = new AbortController();
@@ -56,9 +64,11 @@ export class Jobs {
 
 	constructor(
 		projects: Config["projects"],
-		private readonly settings: Config["jobs"],
-		private readonly logger: Logger,
+		settings: Config["jobs"],
+		logger: Logger,
 	) {
+		this.settings = settings;
+		this.logger = logger;
 		this.projects = new Map(
 			Array.from(projects, ([name, project]) => [
 				name,
@@ -111,8 +121,10 @@ export class Jobs {
 		requestId: string,
 	): Promise<JobRecord> {
 		const queue = this.queueFor(project);
+		requireConfirmedCleanup(queue);
 		// Serialize admission for a project, including the fresh definition check.
 		const accepted = queue.acceptances.then(async () => {
+			requireConfirmedCleanup(queue);
 			const recipes = await this.inspect(project, queue.project, { requestId });
 			if (this.shutdown.signal.aborted) {
 				throw new ApiError(
@@ -121,9 +133,7 @@ export class Jobs {
 					"The server is stopping.",
 				);
 			}
-			if (queue.cleanupUnconfirmed) {
-				throw new ApiError(503, "project_unavailable", unconfirmedPreviousJob);
-			}
+			requireConfirmedCleanup(queue);
 			if (!recipes.some(({ name }) => name === recipe))
 				throw notFound("Unknown recipe.");
 

@@ -16,11 +16,84 @@ test("caps partial stdout and stderr together and preserves UTF-8 suffix and off
 	});
 	logs.end("stdout");
 	expect(logs.read({ offset: 0 })).toEqual({
+		lines: [{ offset: 1, stream: "stderr", message: "あい", truncated: true }],
+		nextOffset: 3,
+		truncated: true,
+	});
+});
+
+test("uses a missing offset for a discarded line and charges only genuine empty lines", () => {
+	const emitted: unknown[] = [];
+	const logs = new JobLogs(3, (line) => emitted.push(line));
+	logs.write("stdout", Buffer.from("old"));
+	logs.write("stderr", Buffer.from("NEW\n"));
+	logs.write("stdout", Buffer.from("\n"));
+	expect(logs.read({ offset: 0 })).toEqual({
+		lines: [{ offset: 0, stream: "stderr", message: "NEW" }],
+		nextOffset: 2,
+		truncated: true,
+	});
+	expect(logs.read({ tail: 1 })).toEqual({
+		lines: [],
+		nextOffset: 2,
+		truncated: true,
+	});
+	expect(emitted).toEqual([{ offset: 0, stream: "stderr", message: "NEW" }]);
+	logs.write("stdout", Buffer.from("\n"));
+	expect(logs.read({ offset: 2 })).toEqual({
+		lines: [{ offset: 2, stream: "stdout", message: "" }],
+		nextOffset: 3,
+		truncated: false,
+	});
+	expect(logs.read({ tail: 3 })).toEqual({
 		lines: [
-			{ offset: 1, stream: "stderr", message: "い", truncated: true },
-			{ offset: 2, stream: "stdout", message: "", truncated: true },
+			{ offset: 0, stream: "stderr", message: "EW", truncated: true },
+			{ offset: 2, stream: "stdout", message: "" },
 		],
 		nextOffset: 3,
+		truncated: true,
+	});
+});
+
+test("keeps the retained range and stream identity of many empty lines", () => {
+	const limit = 1025;
+	const nextOffset = 4099;
+	const logs = new JobLogs(limit, () => {});
+	const newline = Buffer.from("\n");
+	for (let offset = 0; offset < nextOffset; offset++) {
+		logs.write(offset % 2 === 0 ? "stdout" : "stderr", newline);
+	}
+	const range = {
+		lines: Array.from({ length: limit }, (_, index) => {
+			const offset = nextOffset - limit + index;
+			return {
+				offset,
+				stream: offset % 2 === 0 ? "stdout" : "stderr",
+				message: "",
+			};
+		}),
+		nextOffset,
+		truncated: false,
+	};
+	expect(logs.read({ tail: limit })).toEqual(range);
+	expect(logs.read({ offset: nextOffset - limit })).toEqual(range);
+	expect(logs.read({ offset: nextOffset - limit - 1 })).toEqual({
+		...range,
+		truncated: true,
+	});
+	expect(logs.read({ offset: nextOffset })).toEqual({
+		lines: [],
+		nextOffset,
+		truncated: false,
+	});
+});
+
+test("omits a UTF-8 character cut in the middle by log eviction", () => {
+	const logs = new JobLogs(5, () => {});
+	logs.write("stdout", Buffer.from("前あい\n"));
+	expect(logs.read({ tail: 1 })).toEqual({
+		lines: [{ offset: 0, stream: "stdout", message: "い", truncated: true }],
+		nextOffset: 1,
 		truncated: true,
 	});
 });

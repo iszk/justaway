@@ -1,14 +1,16 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { serve } from "@hono/node-server";
 import pino from "pino";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { stringify } from "yaml";
 import { createApp } from "../src/api.ts";
 import { parseConfig } from "../src/config.ts";
 import { Jobs } from "../src/jobs.ts";
+import * as justAdapter from "../src/just.ts";
 
 const token = "test-bearer-secret";
 const uuidv7 =
@@ -127,6 +129,22 @@ test("validates startup configuration, defaults, and project overrides", () => {
 	]) {
 		expect(() => parseConfig(source, token)).toThrow();
 	}
+});
+
+test("rejects a trailing-space token when Node starts the server", async () => {
+	const root = await mkdtemp(join(tmpdir(), "justaway-token-test-"));
+	cleanup.push(() => rm(root, { recursive: true, force: true }));
+	const config = join(root, "justaway.yaml");
+	await writeFile(config, "server: { host: 127.0.0.1 }\nprojects: {}\n");
+	await expect(
+		promisify(execFile)(process.execPath, ["src/index.ts", config], {
+			env: { ...process.env, JUSTAWAY_TOKEN: `${token} ` },
+			timeout: 2_000,
+		}),
+	).rejects.toMatchObject({
+		code: 1,
+		stdout: expect.stringContaining("have no leading or trailing whitespace"),
+	});
 });
 
 test("authenticates, reads an explicit file, and delegates argument defaults and failures to just", async () => {
@@ -443,8 +461,31 @@ test("does not wait for inherited pipes or start the next job after the supervis
 		.toMatch(/^\d+\n$/);
 	const next = await app.run("next");
 	const supervisorPid = Number(await readFile(supervisorFile, "utf8"));
-	process.kill(supervisorPid, "SIGKILL");
-	await app.until(first.body.id, "failed");
+	const resume = Promise.withResolvers<void>();
+	const original = justAdapter.listRecipes;
+	const listRecipes = vi
+		.spyOn(justAdapter, "listRecipes")
+		.mockImplementationOnce(async (...args) => {
+			await resume.promise;
+			return original(...args);
+		});
+	const racing = app.run("next");
+	try {
+		await expect.poll(() => listRecipes.mock.calls.length).toBe(1);
+		process.kill(supervisorPid, "SIGKILL");
+		await app.until(first.body.id, "failed");
+		const blocked = await app.request("/v1/run/a/next", {
+			method: "POST",
+			signal: AbortSignal.timeout(1_000),
+		});
+		expect(blocked.response.status).toBe(503);
+		expect(blocked.body.message).toMatch(/previous job/);
+		expect(listRecipes).toHaveBeenCalledTimes(1);
+	} finally {
+		resume.resolve();
+		await racing.finally(() => listRecipes.mockRestore());
+	}
+	expect((await racing).response.status).toBe(503);
 	expect((await app.get(first.body.id)).body.error).toMatch(
 		/Could not confirm/,
 	);
@@ -452,7 +493,6 @@ test("does not wait for inherited pipes or start the next job after the supervis
 		status: "failed",
 		startedAt: null,
 	});
-	expect((await app.run("next")).response.status).toBe(503);
 	await expect(
 		readFile(join(app.root, "a", "unexpectedly-ran")),
 	).rejects.toHaveProperty("code", "ENOENT");
