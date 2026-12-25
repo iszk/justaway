@@ -1,0 +1,31 @@
+{
+	"name": "justaway",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"packageManager": "pnpm@11.3.0",
+	"engines": {
+		"node": ">=26.1.0"
+	},
+	"scripts": {
+		"dev": "pnpm build:supervisor && node --watch src/index.ts",
+		"start": "node dist/index.js",
+		"check": "tsc --noEmit && biome check",
+		"build": "pnpm build:supervisor && tsc",
+		"build:supervisor": "mkdir -p dist && tmp=$(mktemp dist/.job-supervisor.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && cc -std=c11 -O2 -Wall -Wextra -Werror native/job-supervisor.c -o \"$tmp\" && chmod 755 \"$tmp\" && mv \"$tmp\" dist/job-supervisor",
+		"test": "pnpm build:supervisor && vitest run"
+	},
+	"dependencies": {
+		"@hono/node-server": "^2.1.13",
+		"hono": "^5.0.5",
+		"pino": "^10.4.0",
+		"yaml": "^2.9.1",
+		"zod": "^4.6.7"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.12",
+		"@types/node": "^26.6.12",
+		"typescript": "^6.0.3",
+		"vitest": "^5.1.2"
+	}
+}

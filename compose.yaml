@@ -1,0 +1,22 @@
+services:
+  justaway:
+    build: .
+    init: true
+    environment:
+      JUSTAWAY_TOKEN: ${JUSTAWAY_TOKEN:?Set JUSTAWAY_TOKEN to a non-empty token}
+    ports:
+      - target: ${JUSTAWAY_CONTAINER_PORT:-8080}
+        published: "${JUSTAWAY_HOST_PORT:-8080}"
+        host_ip: "${JUSTAWAY_BIND_IP:-127.0.0.1}"
+    volumes:
+      - type: bind
+        source: ${JUSTAWAY_CONFIG_PATH:-./justaway.yaml}
+        target: /etc/justaway/justaway.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${JUSTAWAY_PROJECT_DIR:?Set JUSTAWAY_PROJECT_DIR to an absolute project directory}
+        target: ${JUSTAWAY_PROJECT_DIR:?Set JUSTAWAY_PROJECT_DIR to an absolute project directory}
+        bind:
+          create_host_path: false

@@ -1,0 +1,4 @@
+# Justaway の動作確認
+[group('justaway')]
+hello:
+    @echo "Hello from Justaway"
