@@ -2,7 +2,49 @@
 
 Justaway は、複数の justfile から選んだレシピを HTTP 経由で実行するサービスです。人間が手元で使う `just deploy` を、AI エージェントからも同じ定義で呼び出せます。
 
-**設計段階** — 以下は v0.1 の利用例です。サーバーと Docker イメージはまだ実装されていません。
+## Docker Compose で試す
+
+リポジトリのルートで、確認用の justfile を登録します。トークンは起動環境に設定します。
+
+```sh
+export JUSTAWAY_PROJECT_DIR="$(pwd -P)/examples"
+cat > justaway.yaml <<EOF
+projects:
+  example:
+    justfile: "${JUSTAWAY_PROJECT_DIR}/justfile"
+EOF
+
+read -rsp 'JUSTAWAY_TOKEN を入力してください ' JUSTAWAY_TOKEN
+printf '\n'
+export JUSTAWAY_TOKEN
+docker compose up -d --build
+
+URL=http://127.0.0.1:8080
+curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$URL/health"
+curl -fsS -H "Authorization: Bearer $JUSTAWAY_TOKEN" "$URL/v1/projects/example"
+curl -fsS -X POST -H "Authorization: Bearer $JUSTAWAY_TOKEN" \
+  "$URL/v1/run/example/hello?wait=5s"
+```
+
+`hello` が成功すると、ジョブの `status` は `succeeded` になります。応答の `id` を使って `GET /v1/jobs/{id}/logs` で出力を取得できます。停止には `docker compose down` を使います。
+
+- `JUSTAWAY_PROJECT_DIR` にプロジェクトを含むホスト側の絶対パスを指定すると、コンテナ内の同じ絶対パスにマウントされます。YAML には各 justfile の絶対パスを記述します。`JUSTAWAY_CONFIG_PATH` で読み込む YAML ファイルを変更できます。
+- `JUSTAWAY_BIND_IP` の既定値は `127.0.0.1` です。`0.0.0.0` やホストの個別 IP に変更できます。`JUSTAWAY_HOST_PORT` でホスト側のポートを変更できます。YAML の `server.port` を変更した場合は `JUSTAWAY_CONTAINER_PORT` を同じ値に設定します。
+- Docker を使うレシピの実行環境には、`docker compose -f compose.yaml -f compose.docker.yaml up -d --build` でホストの Docker ソケットを渡せます。
+
+## ローカル開発
+
+Linux または macOS に Node.js 26.1 以降、pnpm と just 1.60.0 を用意します。テストではローカルの一時ディレクトリに生成した justfile を使います。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm check
+pnpm build
+pnpm test
+pnpm start ./justaway.yaml
+```
+
+`pnpm start` はファイルを指定しなければカレントディレクトリの `justaway.yaml` を読みます。ソースを変更しながら実行するには `pnpm dev ./justaway.yaml` を使います。
 
 ## デプロイを公開する例
 
