@@ -379,6 +379,83 @@ test("uses new definitions at each check and does not run revoked jobs or cancel
 	);
 });
 
+test("logs a bounded justfile diagnostic while keeping the API error generic", async () => {
+	const app = await fixture("mod missing # source-line-only-marker\n");
+	const failure = await app.request("/v1/projects/a");
+	expect(failure.response.status).toBe(503);
+	expect(failure.body).toEqual({
+		error: "project_unavailable",
+		message: "The configured justfile could not be read.",
+	});
+	const requestId = failure.response.headers.get("X-Request-Id");
+	const record = app.records.find(
+		(entry) =>
+			entry.requestId === requestId &&
+			entry.msg === "Could not inspect justfile",
+	);
+	expect(record).toMatchObject({
+		level: 50,
+		project: "a",
+		err: {
+			justExitCode: 1,
+			justSignal: null,
+			justStderr: expect.stringMatching(
+				/^error: could not find source file for module .*\n.*tasks\.just:1:5$/,
+			),
+			justStderrTruncated: false,
+		},
+	});
+	expect(JSON.stringify(record)).not.toContain("source-line-only-marker");
+
+	await writeFile(app.aPath, `mod ${"m".repeat(6500)}\n`);
+	const submission = await app.run("visible");
+	expect(submission.response.status).toBe(503);
+	expect(submission.body).toEqual(failure.body);
+	const longError = app.records.find(
+		(entry) =>
+			entry.requestId === submission.response.headers.get("X-Request-Id") &&
+			entry.msg === "Could not inspect justfile",
+	)?.err as { justStderr: string; justStderrTruncated: boolean };
+	expect(longError.justStderrTruncated).toBe(true);
+	expect(Buffer.byteLength(longError.justStderr)).toBeLessThanOrEqual(4096);
+	expect((await app.request("/v1/jobs")).body).toEqual({ jobs: [] });
+});
+
+test("logs the signal when the just dump child is terminated", async () => {
+	const app = await fixture(recipe("visible", "true"));
+	const bin = join(app.root, "bin");
+	await mkdir(bin);
+	await writeFile(
+		join(bin, "just"),
+		`#!/bin/sh\nprintf '%s\\n' 'dump terminating ${token}' >&2\nkill -TERM "$$"\n`,
+		{ mode: 0o700 },
+	);
+	const previousPath = process.env.PATH;
+	const previousToken = process.env.JUSTAWAY_TOKEN;
+	process.env.PATH = `${bin}:${previousPath ?? ""}`;
+	process.env.JUSTAWAY_TOKEN = token;
+	try {
+		const failure = await app.request("/v1/projects/a");
+		expect(failure.response.status).toBe(503);
+		expect(app.records).toContainEqual(
+			expect.objectContaining({
+				requestId: failure.response.headers.get("X-Request-Id"),
+				msg: "Could not inspect justfile",
+				err: expect.objectContaining({
+					justExitCode: null,
+					justSignal: "SIGTERM",
+					justStderr: "dump terminating *",
+				}),
+			}),
+		);
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		if (previousToken === undefined) delete process.env.JUSTAWAY_TOKEN;
+		else process.env.JUSTAWAY_TOKEN = previousToken;
+	}
+});
+
 test.each(["inherited", "detached"])(
 	"reaps a separate session with %s pipes before starting the next job",
 	async (stdio) => {
