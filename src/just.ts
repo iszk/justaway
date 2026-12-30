@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import type { Project } from "./config.ts";
 import type { JobLogs } from "./logs.ts";
@@ -33,6 +34,27 @@ export interface Recipe {
 const supervisor = fileURLToPath(
 	new URL("../dist/job-supervisor", import.meta.url),
 );
+const dumpStderrLimit = 4096;
+
+function summarizeDumpStderr(stderr: Buffer) {
+	const lines = stripVTControlCharacters(stderr.toString("utf8")).split("\n");
+	const error = lines.findIndex((line) => line.startsWith("error:"));
+	const index = error >= 0 ? error : lines.findIndex((line) => line.trim());
+	const message = lines[index]?.trim();
+	if (!message) return "";
+
+	// just prints the source excerpt below the diagnostic and its location.
+	const location = lines[index + 1]?.trim();
+	const summary = location?.startsWith("——▶ ")
+		? `${message}\n${location}`
+		: message;
+	const token = process.env.JUSTAWAY_TOKEN;
+	const redacted = token ? summary.replaceAll(token, "*") : summary;
+	return new TextDecoder().decode(
+		Buffer.from(redacted).subarray(0, dumpStderrLimit),
+		{ stream: true },
+	);
+}
 
 function invocation(project: Project, args: readonly string[]) {
 	const directory = dirname(project.justfile);
@@ -70,18 +92,30 @@ export async function listRecipes(
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	const output: Buffer[] = [];
-	const errors: Buffer[] = [];
+	const stderr = Buffer.alloc(dumpStderrLimit);
+	let stderrLength = 0;
+	let stderrTruncated = false;
 	child.stdout.on("data", (chunk: Buffer) => output.push(chunk));
-	child.stderr.on("data", (chunk: Buffer) => errors.push(chunk));
+	child.stderr.on("data", (chunk: Buffer) => {
+		const copied = chunk.copy(stderr, stderrLength);
+		stderrLength += copied;
+		stderrTruncated ||= copied < chunk.length;
+	});
 	await new Promise<void>((resolve, reject) => {
 		child.on("error", reject);
-		child.once("close", (code) => {
+		child.once("close", (code, signal) => {
 			if (code === 0) resolve();
 			else
 				reject(
-					new Error("just could not read the configured justfile.", {
-						cause: Buffer.concat(errors).toString("utf8").trim(),
-					}),
+					Object.assign(
+						new Error("just could not read the configured justfile."),
+						{
+							justExitCode: code,
+							justSignal: signal,
+							justStderr: summarizeDumpStderr(stderr.subarray(0, stderrLength)),
+							justStderrTruncated: stderrTruncated,
+						},
+					),
 				);
 		});
 	});
