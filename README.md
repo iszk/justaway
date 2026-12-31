@@ -34,7 +34,9 @@ curl -fsS -X POST -H "Authorization: Bearer $JUSTAWAY_TOKEN" \
 
 ## ローカル開発
 
-Linux に Node.js 26.1 以降、pnpm、just 1.60.0、C コンパイラ（`cc`）を用意します。プロセスの監督に Linux の subreaper と `/proc/thread-self/children` を使います。macOS からは Docker Compose で Linux コンテナを起動できます。テストではローカルの一時ディレクトリに生成した justfile を使います。
+Linux に Node.js 26.1 以降、pnpm 11.3.0、just 1.60.0、C コンパイラ（`cc`）を用意します。プロセスの監督に Linux の subreaper と `/proc/thread-self/children` を使います。macOS からは Docker Compose で Linux コンテナを起動できます。テストではローカルの一時ディレクトリに生成した justfile を使います。
+
+mise を使う場合は、リポジトリのルートで `mise install` を実行すると Node.js、pnpm、just をまとめて導入できます。C コンパイラはシステムに用意してください。mise で導入したツールを使うには、`mise exec -- pnpm check` のように下記のコマンドの先頭に `mise exec --` を付けます。
 
 ```sh
 pnpm install --frozen-lockfile
