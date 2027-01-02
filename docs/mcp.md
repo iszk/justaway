@@ -9,7 +9,7 @@ MCP クライアントから公開レシピを見つけて実行し、ジョブ 
 - REST と同じ HTTP サーバーに、Streamable HTTP の `/mcp` を追加します。検証対象の MCP プロトコルは `2026-07-28` と `2025-11-25` です。両方を同じ公式 TypeScript サーバー SDK で扱います。
 - Node.js 26.1.0、Hono 5、`@modelcontextprotocol/server` 2.6.0 で成立した最小構成を起点とします。Hono から SDK の `createMcpHandler().fetch` に渡し、各ツールはサーバープロセスで共有する `Jobs` を直接呼び出します。ジョブは UUID で参照し、MCP のセッションには紐づけません。HTTP のリクエスト ID を Core に渡し、REST と同じように実行要求をログで追えます。
 - 運用はローカルまたは閉じたネットワーク内を前提とし、Compose のホスト側の既定は `127.0.0.1` です。すべての `/mcp` リクエストに REST と同じ `JUSTAWAY_TOKEN` による Bearer 認証を適用し、トークンの欠落・不一致には HTTP 401 を返します。OAuth は v0.2 の対象外です。
-- 初回は CLI からの利用を対象とし、ブラウザーの Origin は許可しません。`Origin` ヘッダー付きのリクエストは HTTP 403 で拒否し、通常の CLI リクエストは既存の Bearer 認証で検証します。 [Streamable HTTP の仕様](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+- 初回は CLI からの利用を対象とし、`Origin` ヘッダー付きのリクエストは Bearer 認証の前に HTTP 403 で拒否します。その他のリクエストには既存の Bearer 認証を適用します。 [Streamable HTTP の仕様](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
 
 初回の接続確認には Codex CLI を使います。Codex を起動する環境の `JUSTAWAY_TOKEN` に、接続先と同じトークンを設定します。 [Codex の MCP 設定](https://developers.openai.com/codex/mcp)
 
@@ -41,9 +41,9 @@ bearer_token_env_var = "JUSTAWAY_TOKEN"
 
 ### ログの返却量
 
-- 既定は保持中の末尾100行です。`tail` は0以上100以下、`offset` は0以上の安全な整数とし、併用は入力エラーです。`offset` 指定時は要求位置から古い順に最大100行ずつ返します。
-- `structuredContent` に入れるログ結果全体の JSON を UTF-8 で32 KiB以内に収めます。`tail` では新しい行を優先します。`offset` では残りの行を次ページに回し、`hasMore: true` と次の取得に使う `nextOffset` を返します。続きがなければ `hasMore: false` とし、`nextOffset` を次回の差分取得に使えます。
-- 1行でも収まらない場合は JSON 化した結果が上限に収まる UTF-8 の末尾を返し、その行と結果全体を `truncated: true` にします。破棄や切り詰めで失われた出力も `truncated` で示します。ページ分割で後続に残した行は `hasMore` で示します。既存のログ保持上限と行番号は引き継ぎます。
+- 既定は保持中の末尾100行です。`tail` は0以上100以下、`offset` は0以上の安全な整数とし、併用は入力エラーです。`tail: 0` は行を取得せず、現在のカーソルを返します。`offset: 0` は先頭からの取得を要求します。`offset` 指定時は要求位置から古い順に最大100行ずつ返します。
+- `structuredContent` に入れるログ結果全体の JSON を UTF-8 で32 KiB以内に収めます。`tail` では新しい行を優先します。上限により古い行を省いた場合は `truncated: true` を返します。`offset` では残りの行を次ページに回し、`hasMore: true` と次の取得に使う `nextOffset` を返します。続きがなければ `hasMore: false` とし、`nextOffset` を次回の差分取得に使えます。
+- 最優先の1行（`tail` は最新、`offset` は要求位置以降で最古）が単独でも収まらない場合は JSON 化した結果が上限に収まる UTF-8 の末尾を返し、その行と結果全体を `truncated: true` にします。破棄や切り詰めで失われた出力も `truncated` で示します。ページ分割で後続に残した行は `hasMore` で示します。既存のログ保持上限と行番号は引き継ぎます。
 
 ## 受け入れ条件
 

@@ -90,6 +90,7 @@ Docker ソケットは必要な環境で明示的に渡します。ソケット�
 - [設計と信頼境界](docs/design.md) — 実行環境、キュー、ログ、再起動時の挙動
 - [設定](docs/config.md) — YAML、環境変数、公開ルール
 - [REST API](docs/api.md) — 実行、待機、重複時の処理、ログ取得
-- [ロードマップ](docs/roadmap.md) — v0.1 の範囲と MCP 対応
+- [MCP](docs/mcp.md) — Codex CLI の接続設定、ツール、ジョブの追跡
+- [ロードマップ](docs/roadmap.md) — バージョンごとの範囲と受け入れ条件
 
 [MIT License](LICENSE)

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { parseDuration, projectName } from "./config.ts";
 import { ApiError, invalidRequest, notFound } from "./errors.ts";
 import { type Jobs, jobStatuses } from "./jobs.ts";
+import { createMcp } from "./mcp.ts";
 
 type Env = { Variables: { requestId: string } };
 
@@ -53,12 +54,16 @@ async function requireEmptyBody(request: Request) {
 export function createApp(jobs: Jobs, token: string, logger: Logger) {
 	const app = new Hono<Env>();
 	const digest = tokenDigest(token);
+	const serveMcp = createMcp(jobs, logger);
 
 	app.use("*", async (context, next) => {
 		const requestId = randomUUIDv7();
 		context.set("requestId", requestId);
 		context.header("X-Request-Id", requestId);
 		logger.info({ requestId, method: context.req.method }, "Request received");
+		if (context.req.path === "/mcp" && context.req.raw.headers.has("Origin")) {
+			throw new ApiError(403, "forbidden", "Origin is not allowed.");
+		}
 		if (context.req.path !== "/health") {
 			const authorization = context.req.header("Authorization");
 			const supplied = /^Bearer /i.test(authorization ?? "")
@@ -78,6 +83,13 @@ export function createApp(jobs: Jobs, token: string, logger: Logger) {
 			}
 		}
 		await next();
+	});
+
+	app.all("/mcp", async (context) => {
+		const requestId = context.get("requestId");
+		const response = await serveMcp(context.req.raw, requestId);
+		response.headers.set("X-Request-Id", requestId);
+		return response;
 	});
 
 	app.get("/health", (context) => context.json({ status: "ok" }));
@@ -142,14 +154,7 @@ export function createApp(jobs: Jobs, token: string, logger: Logger) {
 	});
 	app.onError((error, context) => {
 		if (error instanceof ApiError) {
-			return context.json(
-				{
-					error: error.code,
-					message: error.message,
-					...(error.jobId ? { jobId: error.jobId } : {}),
-				},
-				error.status,
-			);
+			return context.json(error.body(), error.status);
 		}
 		logger.error(
 			{ requestId: context.get("requestId"), err: error },

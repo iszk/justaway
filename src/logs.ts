@@ -1,6 +1,6 @@
 export type Stream = "stdout" | "stderr";
 
-interface LogLine {
+export interface LogLine {
 	offset: number;
 	stream: Stream;
 	message: string;
@@ -98,12 +98,15 @@ class LineBlock {
 		}
 	}
 
-	read(slot: number): LogLine | undefined {
+	read(slot: number, maxBytes?: number): LogLine | undefined {
 		const flags = this.flags[slot] ?? 0;
 		if (!(flags & present)) return undefined;
 		let start = this.bounds[slot * 2] ?? 0;
 		const end = this.bounds[slot * 2 + 1] ?? 0;
-		const partial = Boolean(flags & truncated);
+		const cutoff =
+			maxBytes === undefined ? start : Math.max(start, end - maxBytes);
+		const partial = Boolean(flags & truncated) || cutoff > start;
+		start = cutoff;
 		// Skip leading continuation bytes if the cutoff bisected a character.
 		if (partial) {
 			while (start < end && ((this.bytes[start] ?? 0) & 0xc0) === 0x80) start++;
@@ -363,10 +366,24 @@ export class JobLogs {
 			query.tail === undefined
 				? (query.offset ?? 0)
 				: Math.max(0, this.nextOffset - query.tail);
-		const lines: LogLine[] = [];
-		if (start >= this.nextOffset)
-			return { lines, nextOffset: this.nextOffset, truncated: false };
+		const lines = [...this.readLines(start)];
+		return {
+			lines,
+			nextOffset: this.nextOffset,
+			truncated:
+				lines.length < this.nextOffset - start ||
+				lines.some((line) => line.truncated),
+		};
+	}
 
+	completedLines(offset: number | undefined, maxLineBytes: number) {
+		return {
+			lines: this.readLines(offset ?? 0, offset === undefined, maxLineBytes),
+			nextOffset: this.nextOffset,
+		};
+	}
+
+	private firstBlock(start: number) {
 		let first = 0;
 		let end = this.blocks.length;
 		while (first < end) {
@@ -375,24 +392,29 @@ export class JobLogs {
 			if (block && block.end <= start) first = middle + 1;
 			else end = middle;
 		}
-		for (let index = first; index < this.blocks.length; index++) {
+		return first;
+	}
+
+	private *readLines(start: number, newestFirst = false, maxBytes?: number) {
+		const first = this.firstBlock(start);
+		const step = newestFirst ? -1 : 1;
+		for (
+			let index = newestFirst ? this.blocks.length - 1 : first;
+			index >= first && index < this.blocks.length;
+			index += step
+		) {
 			const block = this.blocks[index];
 			if (!block) break;
+			const low = Math.max(0, start - block.offset);
+			const high = block.end - block.offset - 1;
 			for (
-				let slot = Math.max(0, start - block.offset);
-				slot < block.end - block.offset;
-				slot++
+				let slot = newestFirst ? high : low;
+				slot >= low && slot <= high;
+				slot += step
 			) {
-				const line = block.read(slot);
-				if (line) lines.push(line);
+				const line = block.read(slot, maxBytes);
+				if (line) yield line;
 			}
 		}
-		return {
-			lines,
-			nextOffset: this.nextOffset,
-			truncated:
-				lines.length < this.nextOffset - start ||
-				lines.some((line) => line.truncated),
-		};
 	}
 }
