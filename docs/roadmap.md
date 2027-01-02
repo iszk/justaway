@@ -17,7 +17,7 @@
 
 ## v0.2 — MCP
 
-Streamable HTTP の `/mcp` を追加し、REST と同じ Core を使います。ツール候補は `list_projects`、`list_recipes`、`run_recipe`、`get_job`、`get_logs` です。ツール定義を固定し、レシピ名は呼び出し時に解決します。justfile 更新の反映はクライアントのツール一覧再取得に依存しません。
+Streamable HTTP の `/mcp` を追加し、REST と同じ Core を使います。固定の6ツールで、プロジェクトと公開レシピの確認からジョブの実行、一覧、状態、ログの取得まで行えます。接続、各ツールの入出力、受け入れ条件は [MCP 仕様](mcp.md) にまとめます。
 
 ## v0.3 以降の候補
 
