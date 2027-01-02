@@ -337,6 +337,14 @@ export class Jobs {
 		return this.find(id).logs.read(query);
 	}
 
+	completedLogLines(
+		id: string,
+		offset: number | undefined,
+		maxLineBytes: number,
+	) {
+		return this.find(id).logs.completedLines(offset, maxLineBytes);
+	}
+
 	async wait(
 		record: JobRecord,
 		timeout: number | undefined,

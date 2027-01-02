@@ -1,7 +1,8 @@
-type ErrorStatus = 400 | 401 | 404 | 409 | 429 | 503;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 503;
 type ErrorCode =
 	| "invalid_request"
 	| "unauthorized"
+	| "forbidden"
 	| "not_found"
 	| "duplicate_job"
 	| "queue_full"
@@ -22,6 +23,13 @@ export class ApiError extends Error {
 		this.status = status;
 		this.code = code;
 		this.jobId = jobId;
+	}
+	body() {
+		return {
+			error: this.code,
+			message: this.message,
+			...(this.jobId ? { jobId: this.jobId } : {}),
+		};
 	}
 }
 

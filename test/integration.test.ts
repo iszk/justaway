@@ -67,11 +67,7 @@ async function fixture(
 		};
 		cleanup.push(close);
 		const port = await ready.promise;
-		const request = async (
-			path: string,
-			init: RequestInit = {},
-			auth = true,
-		) => {
+		const send = async (path: string, init: RequestInit = {}, auth = true) => {
 			const headers = new Headers(init.headers);
 			if (auth) headers.set("Authorization", `Bearer ${token}`);
 			const response = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -79,6 +75,14 @@ async function fixture(
 				headers,
 			});
 			expect(response.headers.get("X-Request-Id")).toMatch(uuidv7);
+			return response;
+		};
+		const request = async (
+			path: string,
+			init?: RequestInit,
+			auth?: boolean,
+		) => {
+			const response = await send(path, init, auth);
 			return { response, body: await response.json() };
 		};
 		const run = (name: string, query = "", project = "a") =>
@@ -91,7 +95,7 @@ async function fixture(
 				.poll(async () => (await get(id)).body.status, { timeout: 4_000 })
 				.toBe(status);
 		};
-		return { close, request, run, get, logs, until };
+		return { close, send, request, run, get, logs, until };
 	};
 	return { root, aPath, records, start, ...(await start()) };
 }
@@ -672,4 +676,533 @@ test("returns the truncated suffix of a line larger than the default log limit o
 	expect(body.lines).toHaveLength(1);
 	expect(Buffer.byteLength(body.lines[0].message)).toBe(1_048_576);
 	expect(body.lines[0].message.endsWith("end")).toBe(true);
+});
+
+const modern = "2026-07-28";
+const legacy = "2025-11-25";
+const toolNames = [
+	"get_job",
+	"get_logs",
+	"list_jobs",
+	"list_projects",
+	"list_recipes",
+	"run_recipe",
+];
+
+function mcpClient(app: Awaited<ReturnType<typeof fixture>>, version = modern) {
+	const clientInfo = { name: "justaway-http-test", version: "1.0.0" };
+	const send = (
+		method: string,
+		params: Record<string, unknown> = {},
+		options: {
+			headers?: HeadersInit;
+			auth?: boolean;
+			signal?: AbortSignal;
+		} = {},
+	) => {
+		const headers = new Headers(options.headers);
+		headers.set("Accept", "application/json, text/event-stream");
+		headers.set("Content-Type", "application/json");
+		if (method !== "initialize") headers.set("MCP-Protocol-Version", version);
+		if (version === modern) {
+			headers.set("Mcp-Method", method);
+			if (method === "tools/call") headers.set("Mcp-Name", String(params.name));
+			params = {
+				...params,
+				_meta: {
+					"io.modelcontextprotocol/protocolVersion": version,
+					"io.modelcontextprotocol/clientInfo": clientInfo,
+					"io.modelcontextprotocol/clientCapabilities": {},
+				},
+			};
+		}
+		return app.send(
+			"/mcp",
+			{
+				method: "POST",
+				headers,
+				signal: options.signal,
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					...(method === "notifications/initialized" ? {} : { id: 1 }),
+					method,
+					params,
+				}),
+			},
+			options.auth,
+		);
+	};
+	const rpc = async (method: string, params?: Record<string, unknown>) => {
+		const response = await send(method, params);
+		expect(response.status).toBe(200);
+		expect(response.headers.get("Mcp-Session-Id")).toBeNull();
+		const body = response.headers
+			.get("Content-Type")
+			?.startsWith("text/event-stream")
+			? JSON.parse(
+					(await response.text()).match(/^data: (.*)$/m)?.[1] ?? "null",
+				)
+			: await response.json();
+		expect(body).toMatchObject({
+			jsonrpc: "2.0",
+			id: 1,
+			result: expect.any(Object),
+		});
+		return { response, result: body.result };
+	};
+	const connect = async () => {
+		if (version === modern) {
+			const { result } = await rpc("server/discover");
+			expect(result.supportedVersions).toContain(version);
+		} else {
+			const { result } = await rpc("initialize", {
+				protocolVersion: version,
+				capabilities: {},
+				clientInfo,
+			});
+			expect(result.protocolVersion).toBe(version);
+			expect((await send("notifications/initialized")).status).toBe(202);
+		}
+	};
+	const call = async (name: string, args: Record<string, unknown> = {}) => {
+		const { response, result } = await rpc("tools/call", {
+			name,
+			arguments: args,
+		});
+		const body = result.structuredContent;
+		if (body !== undefined) {
+			expect(result.content).toEqual([
+				{ type: "text", text: JSON.stringify(body) },
+			]);
+		}
+		return { response, result, body };
+	};
+	return { send, rpc, connect, call };
+}
+
+test.each([modern, legacy])(
+	"serves fixed tools and enforces authentication and strict inputs on MCP %s",
+	async (version) => {
+		const app = await fixture(recipe("hello", "echo hello"));
+		const mcp = mcpClient(app, version);
+		const attemptedRun = {
+			name: "run_recipe",
+			arguments: { project: "a", recipe: "hello" },
+		};
+		for (const headers of [{}, { Authorization: "Bearer wrong" }]) {
+			const response = await mcp.send("tools/call", attemptedRun, {
+				auth: false,
+				headers,
+			});
+			expect(response.status).toBe(401);
+			expect(response.headers.get("WWW-Authenticate")).toBe("Bearer");
+		}
+		for (const method of ["GET", "POST", "DELETE", "OPTIONS"]) {
+			const response = await app.send("/mcp", {
+				method,
+				headers: { Origin: "null" },
+			});
+			expect(response.status).toBe(403);
+		}
+		expect(
+			(await mcp.send("tools/call", attemptedRun, { headers: { Origin: "" } }))
+				.status,
+		).toBe(403);
+		await mcp.connect();
+		const { result } = await mcp.rpc("tools/list");
+		expect(
+			result.tools.map(({ name }: { name: string }) => name).sort(),
+		).toEqual(toolNames);
+		for (const tool of result.tools) {
+			expect(tool.inputSchema).toMatchObject({
+				type: "object",
+				additionalProperties: false,
+			});
+		}
+		expect((await mcp.call("list_projects")).body).toEqual({ projects: ["a"] });
+		expect((await mcp.call("list_recipes", { project: "a" })).body).toEqual({
+			name: "a",
+			recipes: [{ name: "hello", description: null }],
+		});
+		for (const extra of [
+			{ command: "echo hello" },
+			{ args: ["hello"] },
+			{ path: "tasks.just" },
+			{ env: {} },
+		]) {
+			const rejected = await mcp.call("run_recipe", {
+				...attemptedRun.arguments,
+				...extra,
+			});
+			expect(rejected.result.isError).toBe(true);
+			expect(rejected.body).toMatchObject({ error: "invalid_request" });
+		}
+		expect((await mcp.call("list_jobs")).body).toEqual({ jobs: [] });
+		const accepted = await mcp.call("run_recipe", attemptedRun.arguments);
+		await app.until(accepted.body.id, "succeeded");
+		expect(app.records).toContainEqual(
+			expect.objectContaining({
+				msg: "Job registered",
+				requestId: accepted.response.headers.get("X-Request-Id"),
+				jobId: accepted.body.id,
+			}),
+		);
+	},
+);
+
+test("shares MCP and REST queue capacity, duplicates, job IDs, FIFO and request IDs", async () => {
+	const tasks = Array.from({ length: 11 }, (_, i) => `item${i}`);
+	const app = await fixture(
+		[
+			recipe(
+				"hold",
+				"while [ ! -f release ]; do sleep 0.02; done; echo hold >> trace",
+			),
+			...tasks.map((name) => recipe(name, `echo ${name} >> trace`)),
+		].join("\n"),
+	);
+	const mcp = mcpClient(app);
+	const run = (name: string) =>
+		mcp.call("run_recipe", { project: "a", recipe: name });
+	const hold = await run("hold");
+	expect(hold.body.id).toMatch(uuidv7);
+	expect(["queued", "running"]).toContain(hold.body.status);
+	await app.until(hold.body.id, "running");
+	expect(app.records).toContainEqual(
+		expect.objectContaining({
+			msg: "Job registered",
+			requestId: hold.response.headers.get("X-Request-Id"),
+			jobId: hold.body.id,
+		}),
+	);
+
+	const first = await app.run("item0");
+	const second = await run("item1");
+	const mcpDuplicate = await run("item0");
+	expect(mcpDuplicate.result.isError).toBe(true);
+	expect(mcpDuplicate.body).toMatchObject({
+		error: "duplicate_job",
+		jobId: first.body.id,
+	});
+	const restDuplicate = await app.run("item1");
+	expect(restDuplicate.response.status).toBe(409);
+	expect(restDuplicate.body.jobId).toBe(second.body.id);
+
+	const ids = [first.body.id, second.body.id];
+	for (const name of tasks.slice(2, 10)) ids.push((await run(name)).body.id);
+	const full = await run("item10");
+	expect(full.result.isError).toBe(true);
+	expect(full.body).toMatchObject({ error: "queue_full" });
+	expect((await app.run("item10")).response.status).toBe(429);
+	expect((await mcp.call("get_job", { jobId: first.body.id })).body).toEqual(
+		first.body,
+	);
+	expect((await app.get(second.body.id)).body).toEqual(second.body);
+	const restQueued = await app.request("/v1/jobs?project=a&status=queued");
+	const mcpQueued = await mcp.call("list_jobs", {
+		project: "a",
+		status: "queued",
+	});
+	expect(mcpQueued.body).toEqual(restQueued.body);
+	expect(mcpQueued.body.jobs.map(({ id }: { id: string }) => id)).toEqual(
+		[...ids].reverse(),
+	);
+
+	await writeFile(join(app.root, "a", "release"), "");
+	await app.until(ids.at(-1), "succeeded");
+	expect(
+		(await readFile(join(app.root, "a", "trace"), "utf8")).trim().split("\n"),
+	).toEqual(["hold", ...tasks.slice(0, 10)]);
+});
+
+test("recovers a job after losing the MCP response and rechecks queued recipe visibility", async () => {
+	const holdRecipe = recipe(
+		"hold",
+		"while [ ! -f release ]; do sleep 0.02; done",
+	);
+	const app = await fixture(
+		[
+			holdRecipe,
+			recipe("revoked", "touch revoked"),
+			recipe("safe", "echo done"),
+		].join("\n"),
+	);
+	const hold = await app.run("hold");
+	await app.until(hold.body.id, "running");
+	const old = mcpClient(app, legacy);
+	await old.connect();
+	expect(
+		(await old.call("list_recipes", { project: "a" })).body.recipes,
+	).toContainEqual({ name: "revoked", description: null });
+
+	const { promise: entered, resolve: enter } = Promise.withResolvers<void>();
+	const { promise: paused, resolve: resume } = Promise.withResolvers<void>();
+	const inspect = justAdapter.listRecipes;
+	const spy = vi
+		.spyOn(justAdapter, "listRecipes")
+		.mockImplementationOnce(async (...args) => {
+			enter();
+			await paused;
+			return inspect(...args);
+		});
+	const abort = new AbortController();
+	const pending = old.send(
+		"tools/call",
+		{ name: "run_recipe", arguments: { project: "a", recipe: "revoked" } },
+		{ signal: abort.signal },
+	);
+	const disconnected = expect(pending).rejects.toHaveProperty(
+		"name",
+		"AbortError",
+	);
+	try {
+		await entered;
+		abort.abort();
+		await disconnected;
+	} finally {
+		resume();
+		spy.mockRestore();
+	}
+	const mcp = mcpClient(app);
+	await mcp.connect();
+	const queued = () =>
+		mcp.call("list_jobs", { project: "a", status: "queued" });
+	await expect
+		.poll(async () => (await queued()).body.jobs)
+		.toMatchObject([{ project: "a", recipe: "revoked", status: "queued" }]);
+	const jobId = (await queued()).body.jobs[0].id;
+	const safe = await mcp.call("run_recipe", { project: "a", recipe: "safe" });
+
+	await writeFile(
+		app.aPath,
+		[
+			holdRecipe,
+			"revoked:\n    @touch revoked\n",
+			recipe("safe", "echo updated"),
+		].join("\n"),
+	);
+	expect(
+		(await mcp.call("list_recipes", { project: "a" })).body.recipes,
+	).toEqual([
+		{ name: "hold", description: null },
+		{ name: "safe", description: null },
+	]);
+	const rejected = await mcp.call("run_recipe", {
+		project: "a",
+		recipe: "revoked",
+	});
+	expect(rejected.result.isError).toBe(true);
+	expect(rejected.body).toEqual((await app.run("revoked")).body);
+	await writeFile(join(app.root, "a", "release"), "");
+	await app.until(safe.body.id, "succeeded");
+	const failed = await mcp.call("get_job", { jobId });
+	expect(failed.result.isError).toBeFalsy();
+	expect(failed.body).toMatchObject({ status: "failed", startedAt: null });
+	await expect(readFile(join(app.root, "a", "revoked"))).rejects.toHaveProperty(
+		"code",
+		"ENOENT",
+	);
+	expect(
+		(await mcp.call("get_logs", { jobId: safe.body.id })).body.lines,
+	).toMatchObject([{ message: "updated" }]);
+});
+
+test("paginates MCP logs by row and JSON byte limits and uses the final cursor for new output", async () => {
+	const app = await fixture(
+		[
+			recipe(
+				"rows",
+				"seq 125; while [ ! -f release ]; do sleep 0.02; done; echo later",
+			),
+			recipe("wide", "for i in $(seq 80); do printf '%512s\\n' \"$i\"; done"),
+			recipe(
+				"single",
+				'awk \'BEGIN { for(i=0; i<10000; i++) printf "😀"; print "end" }\'',
+			),
+			recipe(
+				"long",
+				'awk \'BEGIN { print "first"; for(i=0; i<14000; i++) printf "%c%s", 34, "😀"; print "終了"; print "last" }\'',
+			),
+		].join("\n"),
+	);
+	const mcp = mcpClient(app);
+	const rows = await app.run("rows");
+	const getLogs = (jobId: string, query = {}) =>
+		mcp.call("get_logs", { jobId, ...query });
+	await expect
+		.poll(
+			async () => (await getLogs(rows.body.id, { tail: 0 })).body.nextOffset,
+		)
+		.toBe(125);
+	const tail = (await getLogs(rows.body.id)).body;
+	expect(tail).toMatchObject({
+		nextOffset: 125,
+		hasMore: false,
+		truncated: false,
+	});
+	expect(tail.lines).toHaveLength(100);
+	expect(tail.lines[0]).toMatchObject({ offset: 25, message: "26" });
+	const first = (await getLogs(rows.body.id, { offset: 0 })).body;
+	expect(first).toMatchObject({
+		nextOffset: 100,
+		hasMore: true,
+		truncated: false,
+	});
+	expect(first.lines).toHaveLength(100);
+	expect(first.lines[0]).toMatchObject({ offset: 0, message: "1" });
+	const last = (await getLogs(rows.body.id, { offset: first.nextOffset })).body;
+	expect(last).toMatchObject({
+		nextOffset: 125,
+		hasMore: false,
+		truncated: false,
+	});
+	expect(last.lines).toHaveLength(25);
+	await writeFile(join(app.root, "a", "release"), "");
+	await app.until(rows.body.id, "succeeded");
+	expect(
+		(await getLogs(rows.body.id, { offset: last.nextOffset })).body,
+	).toEqual({
+		lines: [{ offset: 125, stream: "stdout", message: "later" }],
+		nextOffset: 126,
+		hasMore: false,
+		truncated: false,
+	});
+	for (const bad of [
+		{ tail: 101 },
+		{ tail: -1 },
+		{ offset: 1.5 },
+		{ offset: Number.MAX_SAFE_INTEGER + 1 },
+		{ tail: 0, offset: 0 },
+	]) {
+		const rejected = await getLogs(rows.body.id, bad);
+		expect(rejected.result.isError).toBe(true);
+		expect(rejected.body).toMatchObject({ error: "invalid_request" });
+	}
+	expect(
+		(await getLogs(rows.body.id, { offset: Number.MAX_SAFE_INTEGER })).body,
+	).toEqual({
+		lines: [],
+		nextOffset: 126,
+		hasMore: false,
+		truncated: false,
+	});
+
+	const wide = await app.run("wide", "?wait=2s");
+	const wideFirst = (await getLogs(wide.body.id, { offset: 0 })).body;
+	expect(wideFirst).toMatchObject({ hasMore: true, truncated: false });
+	const wideLast = (
+		await getLogs(wide.body.id, { offset: wideFirst.nextOffset })
+	).body;
+	expect(wideLast).toMatchObject({
+		nextOffset: 80,
+		hasMore: false,
+		truncated: false,
+	});
+	const restWide = (await app.logs(wide.body.id)).body;
+	expect([...wideFirst.lines, ...wideLast.lines]).toEqual(restWide.lines);
+	const wideTail = (await getLogs(wide.body.id)).body;
+	expect(wideTail).toMatchObject({
+		nextOffset: 80,
+		hasMore: false,
+		truncated: true,
+	});
+	expect(wideTail.lines).toEqual(restWide.lines.slice(-wideTail.lines.length));
+	for (const page of [wideFirst, wideLast, wideTail]) {
+		expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(
+			32 * 1024,
+		);
+	}
+
+	const single = await app.run("single", "?wait=2s");
+	const singleTail = (await getLogs(single.body.id, { tail: 1 })).body;
+	expect(singleTail).toMatchObject({
+		nextOffset: 1,
+		hasMore: false,
+		truncated: true,
+	});
+	expect(singleTail.lines).toHaveLength(1);
+	expect(singleTail.lines[0]).toMatchObject({ offset: 0, truncated: true });
+	expect(singleTail.lines[0].message).toMatch(/^😀+end$/u);
+	expect(Buffer.byteLength(JSON.stringify(singleTail))).toBeLessThanOrEqual(
+		32 * 1024,
+	);
+
+	const long = await app.run("long", "?wait=2s");
+	const leading = (await getLogs(long.body.id, { offset: 0 })).body;
+	expect(leading).toMatchObject({
+		nextOffset: 1,
+		hasMore: true,
+		truncated: false,
+	});
+	const oversized = (
+		await getLogs(long.body.id, { offset: leading.nextOffset })
+	).body;
+	expect(oversized).toMatchObject({
+		nextOffset: 2,
+		hasMore: true,
+		truncated: true,
+	});
+	expect(oversized.lines).toHaveLength(1);
+	expect(oversized.lines[0]).toMatchObject({ offset: 1, truncated: true });
+	expect(oversized.lines[0].message).toMatch(/^(?:"?😀)+"?終了$/u);
+	expect(Buffer.byteLength(JSON.stringify(oversized))).toBeLessThanOrEqual(
+		32 * 1024,
+	);
+	expect(
+		(await getLogs(long.body.id, { offset: oversized.nextOffset })).body,
+	).toEqual({
+		lines: [{ offset: 2, stream: "stdout", message: "last" }],
+		nextOffset: 3,
+		hasMore: false,
+		truncated: false,
+	});
+	const latest = (await getLogs(long.body.id)).body;
+	expect(latest).toEqual({
+		lines: [{ offset: 2, stream: "stdout", message: "last" }],
+		nextOffset: 3,
+		hasMore: false,
+		truncated: true,
+	});
+	const restLong = (await app.logs(long.body.id)).body;
+	expect(restLong).toMatchObject({ nextOffset: 3, truncated: false });
+	const longBody = '"😀'.repeat(14000);
+	expect(restLong.lines[1].message).toBe(`${longBody}終了`);
+	expect(restLong.lines[1].message.endsWith(oversized.lines[0].message)).toBe(
+		true,
+	);
+});
+
+test("distinguishes discarded MCP log offsets from pagination and preserves REST tail semantics", async () => {
+	const app = await fixture(
+		recipe(
+			"gap",
+			"printf abc; sleep 0.04; printf 'D\\n' >&2; sleep 0.04; printf '\\n'; sleep 0.04; printf 'HJK\\n' >&2",
+		),
+		{ config: { jobs: { maxLogSize: "4B" } } },
+	);
+	const mcp = mcpClient(app, legacy);
+	const { body: job } = await app.run("gap", "?wait=2s");
+	const retained = {
+		lines: [
+			{ offset: 0, stream: "stderr", message: "D" },
+			{ offset: 2, stream: "stderr", message: "HJK" },
+		],
+		nextOffset: 3,
+		truncated: true,
+		hasMore: false,
+	};
+	expect(
+		(await mcp.call("get_logs", { jobId: job.id, offset: 0 })).body,
+	).toEqual(retained);
+	expect((await mcp.call("get_logs", { jobId: job.id, tail: 2 })).body).toEqual(
+		retained,
+	);
+	expect(
+		(await mcp.call("get_logs", { jobId: job.id, offset: 1 })).body,
+	).toEqual({ ...retained, lines: retained.lines.slice(1) });
+	expect((await app.logs(job.id, "?tail=2")).body).toEqual({
+		lines: retained.lines.slice(1),
+		nextOffset: 3,
+		truncated: true,
+	});
 });
